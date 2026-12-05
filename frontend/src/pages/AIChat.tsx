@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { useLocation } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import {
   Send,
@@ -104,6 +104,7 @@ const RECOMMENDED_MODELS: RecommendedModel[] = [
 ]
 
 const GEMINI_API_KEY_STORAGE = 'k8pilot_gemini_api_key'
+const ACTIVE_SESSION_STORAGE = 'k8pilot_active_session_id'
 
 function formatSize(bytes: number): string {
   if (bytes === 0) return ''
@@ -143,13 +144,23 @@ export default function AIChat() {
   const settingsRef = useRef<HTMLDivElement>(null)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const location = useLocation()
+  const navigate = useNavigate()
 
   const isGeminiModel = selectedModel.startsWith('gemini-')
 
-  const fetchSessions = async () => {
+  const fetchSessions = async (autoRestore = false) => {
     try {
       const resp = await axios.get('/api/ai/sessions')
-      setSessions(resp.data.sessions || [])
+      const sessList: ChatSessionItem[] = resp.data.sessions || []
+      setSessions(sessList)
+      if (autoRestore && sessList.length > 0) {
+        const savedId = localStorage.getItem(ACTIVE_SESSION_STORAGE)
+        if (savedId && sessList.some((s) => s.id === savedId)) {
+          loadSession(savedId)
+        } else if (sessList.length > 0) {
+          loadSession(sessList[0].id)
+        }
+      }
     } catch {
       console.error('Could not fetch sessions')
     }
@@ -159,6 +170,7 @@ export default function AIChat() {
     try {
       setLoading(true)
       setActiveSessionId(sessionId)
+      localStorage.setItem(ACTIVE_SESSION_STORAGE, sessionId)
       const resp = await axios.get(`/api/ai/sessions/${sessionId}`)
       const loaded: Message[] = (resp.data.messages || []).map((m: any) => ({
         role: m.role,
@@ -175,6 +187,7 @@ export default function AIChat() {
 
   const startNewChat = () => {
     setActiveSessionId(null)
+    localStorage.removeItem(ACTIVE_SESSION_STORAGE)
     setMessages([])
   }
 
@@ -193,10 +206,13 @@ export default function AIChat() {
   }
 
   useEffect(() => {
-    if (location.state && (location.state as any).initialPrompt) {
-      setInput((location.state as any).initialPrompt)
+    const state = location.state as { initialPrompt?: string } | null
+    if (state?.initialPrompt) {
+      setInput(state.initialPrompt)
+      // Clear location state immediately after consuming so it does not persist or restore on re-render
+      navigate(location.pathname, { replace: true, state: null })
     }
-  }, [location.state])
+  }, [location.state, location.pathname, navigate])
 
   const fetchModels = async () => {
     try {
@@ -239,7 +255,7 @@ export default function AIChat() {
 
   useEffect(() => {
     fetchModels()
-    fetchSessions()
+    fetchSessions(true)
     if (geminiApiKey) fetchGeminiModels(geminiApiKey)
   }, [])
 
@@ -293,7 +309,7 @@ export default function AIChat() {
       return
     }
 
-    const currentPrompt = input
+    const currentPrompt = input.trim()
     const userMsg: Message = { role: 'user', content: currentPrompt }
     const assistantIndex = messages.length + 1
 
@@ -307,6 +323,9 @@ export default function AIChat() {
     }
     setMessages((prev) => [...prev, userMsg, assistantPlaceholder])
     setInput('')
+    if (location.state) {
+      navigate(location.pathname, { replace: true, state: null })
+    }
     setLoading(true)
 
     try {
@@ -335,7 +354,8 @@ export default function AIChat() {
       const collectedSteps: InvestigationStep[] = []
       let pendingActions: PendingAction[] | undefined = undefined
 
-      while (true) {
+      let streamEnded = false
+      while (!streamEnded) {
         const { value, done } = await reader.read()
         if (done) break
         buffer += decoder.decode(value, { stream: true })
@@ -354,6 +374,7 @@ export default function AIChat() {
               const data = JSON.parse(dataStr)
               if (currentEvent === 'session' && data.session_id) {
                 setActiveSessionId(data.session_id)
+                localStorage.setItem(ACTIVE_SESSION_STORAGE, data.session_id)
                 fetchSessions()
               } else if (currentEvent === 'step') {
                 collectedSteps.push(data)
@@ -379,19 +400,29 @@ export default function AIChat() {
                   )
                 )
               } else if (currentEvent === 'done') {
+                streamEnded = true
                 fetchSessions()
+                break
               }
             } catch {
               // ignore malformed SSE line
             }
           }
         }
+        if (streamEnded) {
+          try {
+            await reader.cancel()
+          } catch {
+            // ignore
+          }
+          break
+        }
       }
 
       setMessages((prev) =>
         prev.map((m, idx) =>
           idx === assistantIndex
-            ? { ...m, isStreaming: false, content: accumulatedText, pendingActions }
+            ? { ...m, isStreaming: false, content: accumulatedText, steps: [...collectedSteps], pendingActions }
             : m
         )
       )
@@ -1013,10 +1044,10 @@ export default function AIChat() {
             )}
           </div>
         ))}
-        {loading && (
+        {loading && messages.length === 0 && (
           <div className="flex justify-start">
             <div className="bg-gray-800 border border-gray-700 rounded-lg px-4 py-2 text-sm text-gray-400 flex items-center gap-2">
-              <Loader size={14} className="animate-spin" /> Thinking...
+              <Loader size={14} className="animate-spin" /> Loading session...
             </div>
           </div>
         )}
@@ -1030,7 +1061,15 @@ export default function AIChat() {
           id="chat-input"
           value={input}
           onChange={e => setInput(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && sendMessage()}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault()
+              sendMessage()
+            }
+          }}
+          autoComplete="off"
+          autoCorrect="off"
+          spellCheck={false}
           placeholder={isGeminiModel ? `Ask K8Pilot (via ${selectedModel})...` : 'Ask about your cluster...'}
           className="flex-1 bg-gray-800 border border-gray-700 rounded-lg px-4 py-2 text-sm focus:outline-none focus:border-blue-500"
         />
