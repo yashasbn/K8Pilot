@@ -750,6 +750,20 @@ def _execute_action(action_data: dict) -> dict:
 
         return {"status": "success", "message": f"Done! Successfully created resource(s) in namespace '{namespace}': {', '.join(created_objs)}"}
 
+    elif action == "describe":
+        target = req.get("name") or req.get("pod") or req.get("deployment") or resource_name
+        v1 = get_k8s_client()
+        try:
+            pod = v1.read_namespaced_pod(name=target, namespace=namespace)
+            phase = pod.status.phase if pod.status else "Unknown"
+            restarts = sum((cs.restart_count or 0) for cs in (pod.status.container_statuses or [])) if pod.status else 0
+            return {
+                "status": "success",
+                "message": f"Pod '{target}' in '{namespace}': phase={phase}, restarts={restarts}, node={pod.spec.node_name if pod.spec else 'unscheduled'}",
+            }
+        except ApiException:
+            return {"status": "error", "message": f"Resource '{target}' not found in namespace '{namespace}'."}
+
     else:
         return {"status": "error", "message": f"Unknown action: {action}"}
 
