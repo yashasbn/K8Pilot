@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
+import MarkdownRenderer from '../components/MarkdownRenderer'
 import {
   Send,
   ChevronDown,
@@ -947,7 +948,37 @@ export default function AIChat() {
                 {/* Content */}
                 {msg.content ? (
                   <div>
-                    {msg.content}
+                    {msg.role === 'assistant' ? (
+                      <MarkdownRenderer
+                        content={msg.content}
+                        onApplyYaml={async (yamlContent) => {
+                          if (!confirm('Apply this YAML manifest to the cluster?')) return
+                          try {
+                            const resp = await axios.post('/api/ai/execute-action', {
+                              action: 'create',
+                              manifest: yamlContent,
+                              namespace: 'default',
+                            })
+                            const statusIcon = resp.data.status === 'success' ? '✅' : '⚠️'
+                            setMessages((prev) => [
+                              ...prev,
+                              { role: 'assistant', content: `${statusIcon} ${resp.data.message}` },
+                            ])
+                          } catch (err: unknown) {
+                            let errMsg = 'Failed to apply manifest.'
+                            if (axios.isAxiosError(err) && err.response?.data?.detail) {
+                              errMsg = err.response.data.detail
+                            }
+                            setMessages((prev) => [
+                              ...prev,
+                              { role: 'assistant', content: `❌ Error: ${errMsg}` },
+                            ])
+                          }
+                        }}
+                      />
+                    ) : (
+                      msg.content
+                    )}
                     {msg.isStreaming && (
                       <span className="inline-block w-2 h-4 ml-1 bg-blue-400 animate-pulse align-middle" />
                     )}
