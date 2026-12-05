@@ -3,6 +3,7 @@ import axios from 'axios'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Cpu, HardDrive, AlertTriangle, CheckCircle2, Clock, RefreshCw, Activity, Layers, Sparkles, AlertOctagon, ArrowRight } from 'lucide-react'
+import MetricsChart from '../components/MetricsChart'
 
 export default function Dashboard() {
   const navigate = useNavigate()
@@ -196,6 +197,9 @@ export default function Dashboard() {
           </div>
         </div>
       </div>
+
+      {/* Historical Prometheus Telemetry */}
+      <MetricsChart />
 
       {/* Row 3: Nodes Table with Live Metrics */}
       <div className="bg-gray-900 rounded-xl border border-gray-800 overflow-hidden shadow-sm">
