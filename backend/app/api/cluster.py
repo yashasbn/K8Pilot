@@ -10,6 +10,8 @@ from app.core.kubernetes import (
     get_custom_objects_client,
     get_networking_client,
     is_k8s_available,
+    list_kube_contexts,
+    switch_kube_context,
 )
 
 router = APIRouter(prefix="/cluster", tags=["cluster"])
@@ -68,6 +70,21 @@ def cluster_status():
         "connected": available,
         "message": "Cluster connected" if available else "No Kubernetes cluster configured. Connect a cluster to see pods, nodes, and deployments.",
     }
+
+
+@router.get("/contexts")
+def get_contexts():
+    """List available kubeconfig contexts."""
+    return list_kube_contexts()
+
+
+@router.post("/context")
+def set_context(payload: dict):
+    """Switch active kubeconfig context."""
+    ctx = payload.get("context")
+    if not ctx:
+        raise HTTPException(status_code=400, detail="Missing 'context' in request body")
+    return switch_kube_context(ctx)
 
 
 @router.get("/nodes")

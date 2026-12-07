@@ -4,6 +4,7 @@ from app.core.config import settings
 
 _k8s_configured = False
 _k8s_available = False
+_active_context: str | None = settings.kube_context
 
 
 def _ensure_config():
@@ -17,13 +18,13 @@ def _ensure_config():
         if settings.kube_config_path:
             config.load_kube_config(
                 config_file=settings.kube_config_path,
-                context=settings.kube_context,
+                context=_active_context,
             )
         else:
             try:
                 config.load_incluster_config()
             except ConfigException:
-                config.load_kube_config(context=settings.kube_context)
+                config.load_kube_config(context=_active_context)
 
         # Disable SSL verification to allow connecting via host.docker.internal
         # (minikube certs are issued for 127.0.0.1, not host.docker.internal)
@@ -72,5 +73,27 @@ def get_networking_client() -> client.NetworkingV1Api:
         raise ConfigException("No Kubernetes cluster configured or reachable.")
     get_k8s_client()  # ensures config is loaded
     return client.NetworkingV1Api()
+
+
+def list_kube_contexts() -> dict:
+    """List available kubeconfig contexts and the currently active context."""
+    global _active_context
+    try:
+        contexts, current = config.list_kube_config_contexts(config_file=settings.kube_config_path or None)
+        names = [c["name"] for c in contexts]
+        active = _active_context or (current["name"] if current else (names[0] if names else None))
+        return {"contexts": names, "active_context": active}
+    except Exception:
+        return {"contexts": [_active_context] if _active_context else [], "active_context": _active_context}
+
+
+def switch_kube_context(context_name: str) -> dict:
+    """Switch the active Kubernetes context and reload client configuration."""
+    global _k8s_configured, _k8s_available, _active_context
+    _active_context = context_name
+    _k8s_configured = False
+    _k8s_available = False
+    available = _ensure_config()
+    return {"active_context": _active_context, "connected": available}
 
 

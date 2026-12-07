@@ -1,15 +1,29 @@
 import { Outlet, Link, useLocation } from 'react-router-dom'
 import { Activity, Box, Layers, Network, MessageSquare, ShieldCheck, AlertOctagon } from 'lucide-react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
 
 export default function Layout() {
   const location = useLocation()
+  const queryClient = useQueryClient()
 
   const { data: incidentStats } = useQuery({
     queryKey: ['incident-stats-badge'],
     queryFn: () => axios.get('/api/incidents/stats').then((r) => r.data),
     refetchInterval: 15000,
+  })
+
+  const { data: contextData } = useQuery({
+    queryKey: ['cluster-contexts'],
+    queryFn: () => axios.get('/api/cluster/contexts').then((r) => r.data),
+    refetchInterval: 30000,
+  })
+
+  const switchContextMutation = useMutation({
+    mutationFn: (ctx: string) => axios.post('/api/cluster/context', { context: ctx }),
+    onSuccess: () => {
+      queryClient.invalidateQueries()
+    },
   })
 
   const navItems = [
@@ -65,12 +79,27 @@ export default function Layout() {
           </nav>
         </div>
 
-        <div className="px-2 py-3 rounded-lg bg-gray-800/40 border border-gray-800 text-[11px] text-gray-400">
+        <div className="px-2.5 py-3 rounded-lg bg-gray-800/40 border border-gray-800 text-[11px] text-gray-400 space-y-2">
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <span className="text-gray-300 font-medium">Cluster Active</span>
+            <span className="text-gray-300 font-medium">Cluster Context</span>
           </div>
-          <p className="text-[10px] text-gray-400 font-mono mt-1">Minikube • metrics-server</p>
+          {contextData?.contexts?.length > 0 ? (
+            <select
+              value={contextData.active_context || ''}
+              onChange={(e) => switchContextMutation.mutate(e.target.value)}
+              disabled={switchContextMutation.isPending}
+              className="w-full bg-gray-950 border border-gray-700 rounded px-2 py-1 text-[11px] font-mono text-blue-300 focus:outline-none focus:border-blue-500"
+            >
+              {contextData.contexts.map((ctx: string) => (
+                <option key={ctx} value={ctx}>
+                  {ctx}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <p className="text-[10px] text-gray-400 font-mono">Minikube • metrics-server</p>
+          )}
         </div>
       </aside>
 
