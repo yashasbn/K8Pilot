@@ -10,6 +10,7 @@ from app.core.database import get_db
 from app.core.monitor import (
     execute_self_healing,
     scan_cluster_for_anomalies,
+    send_webhook_notification,
     monitor_settings,
 )
 from app.models.audit import ClusterIncident
@@ -24,6 +25,7 @@ class HealRequest(BaseModel):
 class MonitorSettingsUpdate(BaseModel):
     auto_heal_enabled: Optional[bool] = None
     scan_interval_seconds: Optional[int] = None
+    webhook_url: Optional[str] = None
 
 
 @router.get("")
@@ -169,5 +171,23 @@ async def update_monitor_settings(update_data: MonitorSettingsUpdate):
         monitor_settings["auto_heal_enabled"] = update_data.auto_heal_enabled
     if update_data.scan_interval_seconds is not None:
         monitor_settings["scan_interval_seconds"] = max(5, update_data.scan_interval_seconds)
+    if update_data.webhook_url is not None:
+        monitor_settings["webhook_url"] = update_data.webhook_url.strip()
 
     return monitor_settings
+
+
+@router.post("/test-webhook")
+async def test_webhook():
+    """Send a test notification to the configured webhook URL."""
+    if not (monitor_settings.get("webhook_url") or "").strip():
+        raise HTTPException(status_code=400, detail="No webhook_url configured")
+    ok = await send_webhook_notification(
+        title="K8Pilot Test Alert",
+        message="This is a test notification from K8Pilot Incident Command Center.",
+        severity="warning",
+        namespace="default",
+    )
+    if not ok:
+        raise HTTPException(status_code=502, detail="Failed to deliver test webhook")
+    return {"status": "success", "message": "Test webhook delivered"}

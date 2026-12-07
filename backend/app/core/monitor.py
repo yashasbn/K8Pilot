@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import logging
 from typing import Any, Dict, List, Optional
 
+import httpx
 from kubernetes.client.exceptions import ApiException
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,9 +22,42 @@ monitor_settings = {
     "auto_heal_enabled": False,
     "scan_interval_seconds": 30,
     "is_running": False,
+    "webhook_url": "",
 }
 
 _monitor_task: Optional[asyncio.Task] = None
+
+
+async def send_webhook_notification(
+    title: str,
+    message: str,
+    severity: str = "warning",
+    namespace: str = "default",
+) -> bool:
+    """Send an incident or self-healing alert to a configured Slack/Discord/generic webhook."""
+    url = (monitor_settings.get("webhook_url") or "").strip()
+    if not url:
+        return False
+
+    emoji = "🚨" if severity == "critical" else "✅" if severity == "resolved" else "⚠️"
+    formatted = f"{emoji} **[K8Pilot | {severity.upper()}]** `{namespace}` — **{title}**\n{message}"
+    payload = {
+        "text": formatted,       # Slack / Mattermost
+        "content": formatted,    # Discord
+        "event": {
+            "title": title,
+            "message": message,
+            "severity": severity,
+            "namespace": namespace,
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(url, json=payload)
+            return resp.status_code < 400
+    except Exception as e:
+        logger.warning(f"Webhook delivery failed: {e}")
+        return False
 
 
 def _extract_workload_owner(pod) -> Dict[str, str]:
@@ -252,6 +286,13 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
             await db.flush()
             detected_incidents.append(new_incident)
 
+            await send_webhook_notification(
+                title=item["title"],
+                message=item["message"],
+                severity=item["severity"],
+                namespace=item["namespace"],
+            )
+
             # Auto-healing execution if configured
             if monitor_settings.get("auto_heal_enabled") and item["recommended_action"] in ("restart", "delete_pod"):
                 try:
@@ -400,6 +441,13 @@ async def execute_self_healing(
         incident.details = details
         incident.status = "resolved"
         await db.commit()
+
+        await send_webhook_notification(
+            title=f"Auto-Healed: {incident.title}",
+            message=heal_message,
+            severity="resolved",
+            namespace=namespace,
+        )
 
         return {
             "status": "success",
