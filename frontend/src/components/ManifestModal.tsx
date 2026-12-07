@@ -1,7 +1,7 @@
-import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useState, useEffect } from 'react'
+import { useQuery, useMutation } from '@tanstack/react-query'
 import axios from 'axios'
-import { X, Copy, Check, Download, FileCode, Loader2 } from 'lucide-react'
+import { X, Copy, Check, Download, FileCode, Loader2, Edit3, Eye, Play, ShieldCheck } from 'lucide-react'
 
 interface ManifestModalProps {
   isOpen: boolean
@@ -19,6 +19,9 @@ export default function ManifestModal({
   namespace,
 }: ManifestModalProps) {
   const [copied, setCopied] = useState(false)
+  const [editMode, setEditMode] = useState(false)
+  const [editedYaml, setEditedYaml] = useState('')
+  const [applyFeedback, setApplyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['manifest', kind, name, namespace],
@@ -27,6 +30,31 @@ export default function ManifestModal({
         .get(`/api/cluster/manifest?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}&namespace=${encodeURIComponent(namespace || 'default')}`)
         .then((r) => r.data),
     enabled: isOpen && !!name && !!kind,
+  })
+
+  useEffect(() => {
+    if (data?.yaml) {
+      setEditedYaml(data.yaml)
+      setApplyFeedback(null)
+    }
+  }, [data?.yaml, isOpen])
+
+  const applyMutation = useMutation({
+    mutationFn: ({ dryRun }: { dryRun: boolean }) =>
+      axios.post('/api/actions/apply-yaml', {
+        manifest: editedYaml,
+        namespace: namespace || 'default',
+        dry_run: dryRun,
+      }),
+    onSuccess: (res) => {
+      setApplyFeedback({ type: 'success', text: res.data?.message || 'Success' })
+    },
+    onError: (err: any) => {
+      setApplyFeedback({
+        type: 'error',
+        text: err.response?.data?.detail || err.message || 'Failed to apply YAML',
+      })
+    },
   })
 
   if (!isOpen) return null
@@ -77,6 +105,21 @@ export default function ManifestModal({
 
           <div className="flex items-center gap-2">
             <button
+              onClick={() => {
+                setEditMode(!editMode)
+                setApplyFeedback(null)
+              }}
+              disabled={isLoading || !data?.yaml}
+              className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition disabled:opacity-50 ${
+                editMode
+                  ? 'bg-blue-600/20 text-blue-300 border-blue-500/40'
+                  : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700 hover:text-white'
+              }`}
+            >
+              {editMode ? <Eye size={14} /> : <Edit3 size={14} />}
+              {editMode ? 'View Mode' : 'Edit YAML'}
+            </button>
+            <button
               onClick={handleCopy}
               disabled={isLoading || !data?.yaml}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition disabled:opacity-50"
@@ -116,6 +159,13 @@ export default function ManifestModal({
               <p className="font-semibold">Failed to load manifest</p>
               <p className="text-xs text-rose-300 mt-1">{(error as any)?.response?.data?.detail || (error as Error).message}</p>
             </div>
+          ) : editMode ? (
+            <textarea
+              value={editedYaml}
+              onChange={(e) => setEditedYaml(e.target.value)}
+              spellCheck={false}
+              className="w-full h-96 bg-gray-950 text-gray-100 font-mono text-xs p-3 rounded-lg border border-gray-800 focus:outline-none focus:border-blue-500 resize-y"
+            />
           ) : (
             <div className="table w-full">
               {lines.map((line: string, idx: number) => (
@@ -132,15 +182,54 @@ export default function ManifestModal({
           )}
         </div>
 
+        {/* Feedback Banner */}
+        {applyFeedback && (
+          <div
+            className={`px-6 py-2 text-xs border-t ${
+              applyFeedback.type === 'success'
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+            }`}
+          >
+            {applyFeedback.text}
+          </div>
+        )}
+
         {/* Footer */}
         <div className="px-6 py-3 border-t border-gray-800 bg-gray-900/80 flex items-center justify-between text-xs text-gray-400">
-          <span>Read-only Kubernetes API manifest export</span>
-          <button
-            onClick={onClose}
-            className="px-4 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 transition font-medium"
-          >
-            Close
-          </button>
+          <span>{editMode ? 'Live YAML Editor (Dry-Run & Apply)' : 'Kubernetes API manifest export'}</span>
+          <div className="flex items-center gap-2">
+            {editMode && (
+              <>
+                <button
+                  onClick={() => applyMutation.mutate({ dryRun: true })}
+                  disabled={applyMutation.isPending}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 transition font-medium disabled:opacity-50"
+                >
+                  <ShieldCheck size={14} />
+                  Dry-Run
+                </button>
+                <button
+                  onClick={() => {
+                    if (confirm('Apply these YAML changes to the cluster?')) {
+                      applyMutation.mutate({ dryRun: false })
+                    }
+                  }}
+                  disabled={applyMutation.isPending}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition font-medium disabled:opacity-50"
+                >
+                  <Play size={14} />
+                  Apply
+                </button>
+              </>
+            )}
+            <button
+              onClick={onClose}
+              className="px-4 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 transition font-medium"
+            >
+              Close
+            </button>
+          </div>
         </div>
       </div>
     </div>
