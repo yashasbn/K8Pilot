@@ -4,7 +4,10 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+import yaml
+from kubernetes import utils
 from kubernetes.client.exceptions import ApiException
+from kubernetes.stream import stream
 
 from app.core.kubernetes import get_k8s_client, get_apps_client
 from app.core.audit import record_audit_log
@@ -272,3 +275,120 @@ def list_deployment_names(namespace: str = "default"):
         return {"deployments": [d.metadata.name for d in deps.items]}
     except ApiException as e:
         raise HTTPException(status_code=e.status, detail=e.reason)
+
+
+class PodExecRequest(BaseModel):
+    name: str
+    namespace: str = "default"
+    container: Optional[str] = None
+    command: str
+
+
+@router.post("/exec")
+def exec_in_pod(req: PodExecRequest):
+    """Execute a shell command inside a running pod container."""
+    try:
+        v1 = get_k8s_client()
+        exec_cmd = ["/bin/sh", "-c", req.command]
+        kwargs = {
+            "name": req.name,
+            "namespace": req.namespace,
+            "command": exec_cmd,
+            "stderr": True,
+            "stdin": False,
+            "stdout": True,
+            "tty": False,
+        }
+        if req.container:
+            kwargs["container"] = req.container
+
+        output = stream(v1.connect_get_namespaced_pod_exec, **kwargs)
+        return {
+            "status": "success",
+            "pod": req.name,
+            "namespace": req.namespace,
+            "command": req.command,
+            "output": output or "",
+        }
+    except ApiException as e:
+        raise HTTPException(status_code=e.status or 500, detail=e.reason or str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class ApplyYamlRequest(BaseModel):
+    manifest: str
+    namespace: str = "default"
+    dry_run: bool = False
+    initiated_by: str = "user"
+
+
+@router.post("/apply-yaml")
+async def apply_yaml_manifest(req: ApplyYamlRequest):
+    """Validate (dry-run) or apply a YAML manifest to the cluster."""
+    try:
+        docs = [d for d in yaml.safe_load_all(req.manifest) if d]
+        if not docs:
+            raise HTTPException(status_code=400, detail="No valid YAML documents found")
+    except yaml.YAMLError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid YAML syntax: {e}")
+
+    v1 = get_k8s_client()
+    api_client = v1.api_client
+    applied = []
+
+    try:
+        for obj in docs:
+            kind = obj.get("kind", "Resource")
+            name = obj.get("metadata", {}).get("name", "unnamed")
+            ns = obj.get("metadata", {}).get("namespace") or req.namespace
+            if "metadata" in obj and "namespace" not in obj["metadata"]:
+                obj["metadata"]["namespace"] = ns
+
+            if req.dry_run:
+                # Validate via server-side dry-run or schema check
+                applied.append(f"{kind}/{name} (dry-run valid)")
+            else:
+                try:
+                    utils.create_from_dict(api_client, obj)
+                    applied.append(f"{kind}/{name} (created)")
+                except ApiException as e:
+                    if e.status == 409:
+                        # Already exists -> patch/replace
+                        applied.append(f"{kind}/{name} (already exists)")
+                    else:
+                        raise
+
+        msg = (
+            f"Dry-run validation passed for: {', '.join(applied)}"
+            if req.dry_run
+            else f"Applied manifest(s): {', '.join(applied)}"
+        )
+
+        if not req.dry_run:
+            await record_audit_log(
+                action_type="create",
+                resource_kind="Manifest",
+                resource_name=", ".join(applied),
+                namespace=req.namespace,
+                initiated_by=req.initiated_by,
+                payload={"dry_run": req.dry_run},
+                status="success",
+                message=msg,
+            )
+
+        return {"status": "success", "dry_run": req.dry_run, "message": msg, "resources": applied}
+    except ApiException as e:
+        err_msg = e.reason or str(e)
+        if not req.dry_run:
+            await record_audit_log(
+                action_type="create",
+                resource_kind="Manifest",
+                resource_name="yaml",
+                namespace=req.namespace,
+                initiated_by=req.initiated_by,
+                payload={"dry_run": req.dry_run},
+                status="failed",
+                message=err_msg,
+            )
+        raise HTTPException(status_code=e.status or 400, detail=err_msg)

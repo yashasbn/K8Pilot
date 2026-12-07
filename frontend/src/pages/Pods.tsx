@@ -257,8 +257,11 @@ function PodDrawer({
   onRestartSuccess: () => void
   onDiagnose: (prompt: string) => void
 }) {
-  const [tab, setTab] = useState<'logs' | 'events' | 'details'>('logs')
+  const [tab, setTab] = useState<'logs' | 'events' | 'details' | 'terminal'>('logs')
   const [tailLines, setTailLines] = useState(100)
+  const [termCmd, setTermCmd] = useState('')
+  const [termHistory, setTermHistory] = useState<{ cmd: string; output: string; error?: boolean }[]>([])
+  const [termRunning, setTermRunning] = useState(false)
   const [logs, setLogs] = useState<string>('')
   const [logsLoading, setLogsLoading] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -294,6 +297,26 @@ function PodDrawer({
   useEffect(() => {
     if (tab === 'logs') fetchLogs()
   }, [pod.name, pod.namespace, tailLines, tab])
+
+  const runTermCmd = async () => {
+    const cmd = termCmd.trim()
+    if (!cmd || termRunning) return
+    setTermRunning(true)
+    setTermCmd('')
+    try {
+      const resp = await axios.post('/api/actions/exec', {
+        name: pod.name,
+        namespace: pod.namespace,
+        command: cmd,
+      })
+      setTermHistory((prev) => [...prev, { cmd, output: resp.data.output || '(no output)' }])
+    } catch (err: any) {
+      const errMsg = err?.response?.data?.detail || err.message || 'Command failed'
+      setTermHistory((prev) => [...prev, { cmd, output: errMsg, error: true }])
+    } finally {
+      setTermRunning(false)
+    }
+  }
 
   const copyLogs = () => {
     navigator.clipboard.writeText(logs)
@@ -406,6 +429,16 @@ Provide a structured technical diagnosis:
           {podEvents.length > 0 && (
             <span className="text-3xs px-1.5 rounded-full bg-gray-800 text-gray-300">{podEvents.length}</span>
           )}
+        </button>
+
+        <button
+          onClick={() => setTab('terminal')}
+          className={`py-3 border-b-2 flex items-center gap-1.5 transition ${
+            tab === 'terminal' ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-200'
+          }`}
+        >
+          <Terminal size={14} />
+          <span>Terminal</span>
         </button>
 
         <button
@@ -524,6 +557,48 @@ Provide a structured technical diagnosis:
               )) ?? (
                 <div className="text-gray-500 text-3xs">No container details available.</div>
               )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'terminal' && (
+          <div className="flex flex-col h-full bg-gray-950 rounded-lg border border-gray-800 p-3 font-mono text-xs">
+            <div className="flex-1 overflow-auto space-y-3 mb-3">
+              {termHistory.length === 0 && (
+                <div className="text-gray-500 text-[11px]">
+                  Connected to <span className="text-blue-400">{pod.namespace}/{pod.name}</span>. Run a shell command (e.g. <code>ls -la</code>, <code>env</code>, <code>uname -a</code>).
+                </div>
+              )}
+              {termHistory.map((item, idx) => (
+                <div key={idx} className="space-y-1">
+                  <div className="text-emerald-400">
+                    <span className="text-gray-500">$ </span>
+                    {item.cmd}
+                  </div>
+                  <pre className={`whitespace-pre-wrap break-all ${item.error ? 'text-rose-400' : 'text-gray-300'}`}>
+                    {item.output}
+                  </pre>
+                </div>
+              ))}
+            </div>
+            <div className="flex items-center gap-2 border-t border-gray-800 pt-2">
+              <span className="text-emerald-400 font-bold">$</span>
+              <input
+                type="text"
+                value={termCmd}
+                onChange={(e) => setTermCmd(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && runTermCmd()}
+                placeholder="Enter command..."
+                disabled={termRunning}
+                className="flex-1 bg-transparent text-gray-100 focus:outline-none text-xs"
+              />
+              <button
+                onClick={runTermCmd}
+                disabled={termRunning || !termCmd.trim()}
+                className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-sans font-medium disabled:opacity-50"
+              >
+                {termRunning ? 'Running...' : 'Run'}
+              </button>
             </div>
           </div>
         )}
