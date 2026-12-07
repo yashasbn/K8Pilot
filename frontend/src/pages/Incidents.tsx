@@ -15,6 +15,7 @@ import {
   Clock,
   Zap,
   RotateCcw,
+  Bell,
 } from 'lucide-react'
 
 interface IncidentItem {
@@ -53,6 +54,7 @@ export default function Incidents() {
   const [namespaceFilter, setNamespaceFilter] = useState<string>('_all')
   const [search, setSearch] = useState<string>('')
   const [actionSuccessMsg, setActionSuccessMsg] = useState<string | null>(null)
+  const [webhookUrl, setWebhookUrl] = useState<string>('')
 
   // Fetch stats
   const { data: stats, refetch: refetchStats } = useQuery({
@@ -64,7 +66,31 @@ export default function Incidents() {
   // Fetch monitor settings
   const { data: settings, refetch: refetchSettings } = useQuery({
     queryKey: ['incident-settings'],
-    queryFn: () => axios.get('/api/incidents/settings').then((r) => r.data),
+    queryFn: () =>
+      axios.get('/api/incidents/settings').then((r) => {
+        if (r.data?.webhook_url !== undefined) setWebhookUrl(r.data.webhook_url)
+        return r.data
+      }),
+  })
+
+  const saveWebhookMutation = useMutation({
+    mutationFn: () => axios.post('/api/incidents/settings', { webhook_url: webhookUrl }),
+    onSuccess: () => {
+      refetchSettings()
+      setActionSuccessMsg('Alerting webhook URL saved.')
+      setTimeout(() => setActionSuccessMsg(null), 4000)
+    },
+  })
+
+  const testWebhookMutation = useMutation({
+    mutationFn: () => axios.post('/api/incidents/test-webhook'),
+    onSuccess: () => {
+      setActionSuccessMsg('Test webhook delivered successfully!')
+      setTimeout(() => setActionSuccessMsg(null), 4000)
+    },
+    onError: (err: any) => {
+      alert(err?.response?.data?.detail || 'Failed to deliver test webhook')
+    },
   })
 
   // Fetch namespaces
@@ -296,6 +322,37 @@ export default function Incidents() {
             {stats?.resolved ?? 0}
           </p>
           <span className="text-[11px] text-gray-500">Historical remediations</span>
+        </div>
+      </div>
+
+      {/* Alerting Webhook Bar */}
+      <div className="bg-gray-900 border border-gray-800 rounded-xl p-3.5 flex flex-col sm:flex-row items-center gap-3">
+        <div className="flex items-center gap-2 text-xs text-gray-300 font-medium shrink-0">
+          <Bell size={14} className="text-blue-400" />
+          <span>Alerting Webhook (Slack / Discord):</span>
+        </div>
+        <input
+          type="url"
+          value={webhookUrl}
+          onChange={(e) => setWebhookUrl(e.target.value)}
+          placeholder="https://hooks.slack.com/services/... or Discord webhook URL"
+          className="flex-1 w-full bg-gray-950 border border-gray-800 rounded-lg px-3 py-1.5 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500 font-mono"
+        />
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={() => saveWebhookMutation.mutate()}
+            disabled={saveWebhookMutation.isPending}
+            className="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-medium border border-gray-700 transition disabled:opacity-50"
+          >
+            Save
+          </button>
+          <button
+            onClick={() => testWebhookMutation.mutate()}
+            disabled={testWebhookMutation.isPending || !webhookUrl.trim()}
+            className="px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 text-xs font-medium border border-blue-500/30 transition disabled:opacity-50"
+          >
+            Test
+          </button>
         </div>
       </div>
 
