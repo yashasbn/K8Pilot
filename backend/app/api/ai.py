@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Header
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -14,12 +16,12 @@ from app.core.kubernetes import get_k8s_client, get_apps_client
 from app.core.database import AsyncSessionLocal
 from app.models.chat import ChatSession, ChatMessage
 from app.core.audit import record_audit_log
+from app.api.actions import _ManifestApplyError, _api_error_message, _apply_docs, _load_manifest_docs
 from app.core.agent import (
     investigate_target,
     stream_ollama_tokens,
     stream_gemini_tokens,
 )
-from kubernetes import utils
 from kubernetes.client.exceptions import ApiException
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -433,7 +435,7 @@ async def smart_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header(
         pass
 
     # Get current cluster context for the AI (aware of target namespace)
-    cluster_context = _get_cluster_context(req)
+    cluster_context = await asyncio.to_thread(_get_cluster_context, req)
 
     system_prompt = f"""You are K8Pilot, an expert AI Kubernetes site reliability engineer (SRE) and operations assistant.
 
@@ -591,7 +593,7 @@ async def execute_action_endpoint(req: dict):
     resource_kind = kind_map.get(action, "Resource")
 
     try:
-        result = _execute_action(req)
+        result = await asyncio.to_thread(_execute_action, req)
         await record_audit_log(
             action_type=action,
             resource_kind=resource_kind,
@@ -604,6 +606,16 @@ async def execute_action_endpoint(req: dict):
         )
         return result
     except Exception as e:
+        if isinstance(e, HTTPException):
+            status_code, detail = e.status_code, str(e.detail)
+        elif isinstance(e, _ManifestApplyError):
+            status_code, detail = e.status, e.message
+        elif isinstance(e, ApiException):
+            status_code, detail = e.status or 500, _api_error_message(e)
+        elif isinstance(e, KeyError):
+            status_code, detail = 400, f"Missing required field: {e.args[0]}"
+        else:
+            status_code, detail = None, str(e)
         await record_audit_log(
             action_type=action,
             resource_kind=resource_kind,
@@ -612,9 +624,11 @@ async def execute_action_endpoint(req: dict):
             initiated_by="ai",
             payload=req,
             status="failed",
-            message=str(e),
+            message=detail,
         )
-        raise HTTPException(status_code=500, detail=f"Action execution failed: {e}")
+        if status_code is None:
+            raise
+        raise HTTPException(status_code=status_code, detail=f"Action execution failed: {detail}")
 
 
 @router.post("/generate-manifest")
@@ -693,10 +707,9 @@ def _execute_action(action_data: dict) -> dict:
         return {"status": "success", "message": f"Done! Deployment '{deployment}' scaled to {replicas} replicas."}
 
     elif action == "restart":
-        import datetime
         deployment = action_data["deployment"]
         apps = get_apps_client()
-        now = datetime.datetime.utcnow().isoformat() + "Z"
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         body = {
             "spec": {
                 "template": {
@@ -724,34 +737,14 @@ def _execute_action(action_data: dict) -> dict:
         return {"status": "success", "message": f"Logs from pod '{name}':\n\n```\n{logs}\n```"}
 
     elif action == "create":
-        manifest_str = action_data["manifest"]
-        # Use K8s client config to build a helper API client
-        from kubernetes.client import ApiClient
-        k8s_client = ApiClient()
-        
-        # Parse the YAML manifest(s)
-        try:
-            yaml_dicts = list(yaml.safe_load_all(manifest_str))
-        except Exception as e:
-            return {"status": "error", "message": f"Failed to parse manifest YAML: {e}"}
-
-        created_objs = []
-        for obj in yaml_dicts:
-            if not obj:
-                continue
-            # Force target namespace if specified
-            if "metadata" in obj:
-                obj["metadata"]["namespace"] = namespace
-            
-            utils.create_from_dict(k8s_client, obj)
-            kind = obj.get("kind", "Resource")
-            name = obj.get("metadata", {}).get("name", "unnamed")
-            created_objs.append(f"{kind} '{name}'")
-
-        return {"status": "success", "message": f"Done! Successfully created resource(s) in namespace '{namespace}': {', '.join(created_objs)}"}
+        docs = _load_manifest_docs(action_data["manifest"])
+        for obj in docs:
+            obj["metadata"]["namespace"] = namespace
+        created = _apply_docs(get_k8s_client().api_client, docs, namespace, dry_run=False, create_only=True)
+        return {"status": "success", "message": f"Done! Resource(s) in namespace '{namespace}': {', '.join(created)}"}
 
     else:
-        return {"status": "error", "message": f"Unknown action: {action}"}
+        raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
 
 
 async def _call_ollama(prompt: str, model: str | None = None) -> dict:
@@ -874,7 +867,7 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
                 yield f"event: step\ndata: {json.dumps(step)}\n\n"
 
         # 3. Construct prompt incorporating cluster context and investigated evidence
-        cluster_context = _get_cluster_context(req)
+        cluster_context = await asyncio.to_thread(_get_cluster_context, req)
         system_prompt = f"""You are K8Pilot, an expert AI Kubernetes site reliability engineer (SRE) and operations assistant.
 
 YOUR CAPABILITIES:

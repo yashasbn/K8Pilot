@@ -1,10 +1,13 @@
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Security
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from kubernetes.config.config_exception import ConfigException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from app.api import cluster, metrics, ai, health, actions, audit, incidents
 from app.core.config import settings
@@ -36,6 +39,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "backend"])
+
+
+@app.exception_handler(ConfigException)
+@app.exception_handler(Urllib3HTTPError)
+async def cluster_unavailable_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": "Kubernetes cluster is not configured or unreachable"})
 
 
 def require_api_token(
