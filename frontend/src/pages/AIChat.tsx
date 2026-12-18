@@ -125,6 +125,7 @@ export default function AIChat() {
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false)
   const [modelsLoading, setModelsLoading] = useState(true)
   const [downloadingModels, setDownloadingModels] = useState<string[]>([])
+  const downloadingRef = useRef<string[]>([])
   const [modelTab, setModelTab] = useState<'local' | 'cloud' | 'download'>('local')
   const [modelSearch, setModelSearch] = useState('')
 
@@ -231,8 +232,9 @@ export default function AIChat() {
   const fetchPullStatus = async () => {
     try {
       const resp = await axios.get('/api/ai/pull/status')
-      const downloading = resp.data.downloading || []
-      if (downloadingModels.some((m: string) => !downloading.includes(m))) fetchModels()
+      const downloading: string[] = resp.data.downloading || []
+      if (downloadingRef.current.some((m) => !downloading.includes(m))) fetchModels()
+      downloadingRef.current = downloading
       setDownloadingModels(downloading)
     } catch {
       console.error('Could not fetch pull status')
@@ -262,9 +264,12 @@ export default function AIChat() {
 
   useEffect(() => {
     fetchPullStatus()
-    const interval = setInterval(fetchPullStatus, 4000)
+    const interval = setInterval(() => {
+      if (!document.hidden) fetchPullStatus()
+    }, 4000)
     return () => clearInterval(interval)
-  }, [downloadingModels])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- poll on a fixed interval for the page lifetime
+  }, [])
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -286,7 +291,8 @@ export default function AIChat() {
   const saveGeminiKey = () => {
     const trimmed = apiKeyInput.trim()
     setGeminiApiKey(trimmed)
-    trimmed ? localStorage.setItem(GEMINI_API_KEY_STORAGE, trimmed) : localStorage.removeItem(GEMINI_API_KEY_STORAGE)
+    if (trimmed) localStorage.setItem(GEMINI_API_KEY_STORAGE, trimmed)
+    else localStorage.removeItem(GEMINI_API_KEY_STORAGE)
     setSettingsOpen(false)
     fetchGeminiModels(trimmed)
   }
