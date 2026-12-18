@@ -1,0 +1,30 @@
+id: imagepull-bad-tag
+title: ImagePullBackOff from a non-existent image tag
+description: >
+  A release pinned an image tag that was never published, so the pod can never start.
+deployment: web
+manifests: |
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: web
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: {app: web}
+    template:
+      metadata:
+        labels: {app: web}
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.99.99-k8pilot-missing
+fault_reasons: [ImagePullBackOff, ErrImagePull]
+question: Pods for deployment web in namespace {namespace} never start. Why?
+expected:
+  evidence:
+    - [ImagePullBackOff, ErrImagePull]
+    - [1.99.99-k8pilot-missing]
+  root_cause:
+    - [ImagePullBackOff, ErrImagePull, pull the image, pulling image, image pull]
+    - [1.99.99-k8pilot-missing, tag does not exist, tag not found, not found, manifest unknown, does not exist]
