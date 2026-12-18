@@ -39,6 +39,35 @@ K8PILOT_API_TOKEN=<token> KUBE_CONTEXT=K8Pilot backend/.venv/bin/python scripts/
 
 It deploys broken workloads into a temporary `k8pilot-e2e` namespace, checks that K8Pilot detects them, and deletes the namespace afterwards.
 
+### SRE evaluation scenarios
+
+Use a disposable cluster with access to the scenario container images. The harness
+creates intentionally failing workloads in fresh, randomly named namespaces. It
+deletes only namespaces it created, unless `--keep` is specified; interrupted
+runs may leave namespaces labeled `k8pilot.dev/eval=true` for manual inspection.
+Review the scenarios before running them, and do not use a production cluster.
+
+```bash
+make eval                                      # macOS/Linux; evidence only
+make eval EVAL_ARGS="--scenario oomkilled"     # one scenario
+make eval EVAL_ARGS="--llm --model llama3"     # optional local Ollama diagnosis
+```
+
+```powershell
+.\run.ps1 eval
+.\run.ps1 eval --scenario oomkilled
+.\run.ps1 eval --llm --model llama3
+```
+
+The commands default to the `K8Pilot` context; set `KUBE_CONTEXT` to select
+another cluster. `--llm` requires a running Ollama server with the chosen model
+already available and sufficient memory. JSON and Markdown results are written
+to the ignored `backend/evals/results/` directory. CI runs evidence-only
+evaluation; `--min-evidence 1` requires all rubric terms to be found. Evidence
+matching is a small, keyword-based test, not a measure of overall diagnostic
+quality or action safety. LLM runs additionally check a limited root-cause rubric
+and selected unsafe action proposals.
+
 ## Database changes
 
 Schema changes need an Alembic migration. The backend applies migrations on startup.

@@ -1,4 +1,4 @@
-.PHONY: help cluster-up cluster-down infra-up infra-down monitoring logs backend frontend dev clean setup-dev lint typecheck test check
+.PHONY: help cluster-up cluster-down infra-up infra-down monitoring logs backend frontend dev clean setup-dev lint typecheck test check eval
 
 cluster_compose = docker compose -f docker-compose.yml -f docker-compose.cluster.yml
 PY ?= $(CURDIR)/backend/.venv/bin/python
@@ -82,6 +82,10 @@ test: ## Run backend (unittest + coverage) and frontend (vitest) tests
 	cd frontend && npm test
 
 check: lint typecheck test ## Run every check CI runs
+
+EVAL_ARGS ?=
+eval: ## Run the SRE eval scenarios against the cluster (EVAL_ARGS="--llm" to score the LLM too)
+	cd backend && KUBE_CONTEXT=$${KUBE_CONTEXT:-K8Pilot} $(PY) -m evals.run $(EVAL_ARGS)
 
 # ─── Sample Workloads ────────────────────────────────────────────────
 

@@ -94,7 +94,7 @@ make setup-dev && make check            # macOS/Linux
 .\run.ps1 setup-dev; .\run.ps1 check    # Windows PowerShell
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the end-to-end smoke test and database migration workflow.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the end-to-end smoke test, SRE evaluation scenarios, and database migration workflow.
 
 ### macOS/Linux
 ```bash

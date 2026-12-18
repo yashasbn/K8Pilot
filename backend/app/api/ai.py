@@ -14,6 +14,8 @@ from sqlalchemy.orm import selectinload
 
 from app.api.actions import _api_error_message, _apply_docs, _load_manifest_docs, _ManifestApplyError
 from app.core.agent import (
+    build_stream_prompt,
+    get_cluster_context,
     investigate_target,
     stream_gemini_tokens,
     stream_ollama_tokens,
@@ -652,33 +654,7 @@ Provide recommendations in a structured format with estimated savings."""
 
 def _get_cluster_context(req: AnalyzeRequest) -> str:
     """Gather current cluster state for AI context, supporting target namespace."""
-    user_msg = req.context or ""
-    try:
-        v1 = get_k8s_client()
-        ns_match = re.search(r"namespace\s+['\"]?([a-zA-Z0-9_-]+)['\"]?", user_msg, re.IGNORECASE)
-        target_ns = ns_match.group(1) if ns_match else "default"
-
-        # List pods in target namespace
-        pods = v1.list_namespaced_pod(namespace=target_ns)
-        pod_list = []
-        for i, pod in enumerate(pods.items, 1):
-            restarts = sum(cs.restart_count for cs in (pod.status.container_statuses or []))
-            pod_list.append(f"  {i}. {pod.metadata.name} (phase={pod.status.phase}, restarts={restarts})")
-
-        context = f"Pods in '{target_ns}' namespace:\n"
-        context += "\n".join(pod_list) if pod_list else "  (none)"
-
-        if target_ns != "default":
-            try:
-                def_pods = v1.list_namespaced_pod(namespace="default")
-                def_list = [f"  - {p.metadata.name} ({p.status.phase})" for p in def_pods.items]
-                context += "\n\nPods in 'default' namespace:\n" + "\n".join(def_list)
-            except Exception:
-                pass
-
-        return context
-    except Exception as e:
-        return f"(Could not fetch cluster state: {e})"
+    return get_cluster_context(req.context or "")
 
 
 def _execute_action(action_data: dict) -> dict:
@@ -862,43 +838,7 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
 
         # 3. Construct prompt incorporating cluster context and investigated evidence
         cluster_context = await asyncio.to_thread(_get_cluster_context, req)
-        system_prompt = f"""You are K8Pilot, an expert AI Kubernetes site reliability engineer (SRE) and operations assistant.
-
-YOUR CAPABILITIES:
-1. DIAGNOSTICS & TROUBLESHOOTING:
-   When diagnosing an issue or responding to an operational request:
-   - Provide a structured technical diagnostic report in clean markdown.
-   - Breakdown:
-     * **Health Summary**: Assess if the issue is benign/informational, warning, or critical.
-     * **Log & Error Analysis**: Explain what the logs, events, or exit codes indicate.
-     * **Root Cause**: Specific underlying technical cause.
-     * **Recommended Fix / Next Steps**: Concrete steps for the operator.
-   - Do NOT output an action block when providing a diagnosis unless a specific operational action is genuinely required to fix the issue.
-
-2. CLUSTER ACTIONS:
-   When the user explicitly asks to perform an action on the cluster (or when an operational fix is necessary):
-   Respond with a JSON action block wrapped in ```action ... ``` code tags:
-   - {{"action": "delete_pod", "name": "<pod-name>", "namespace": "<ns>"}}
-   - {{"action": "delete_namespace", "name": "<namespace>"}}
-   - {{"action": "scale", "deployment": "<name>", "namespace": "<ns>", "replicas": <n>}}
-   - {{"action": "restart", "deployment": "<name>", "namespace": "<ns>"}}
-   - {{"action": "create", "manifest": "<yaml-string>", "namespace": "<ns>"}}
-
-CRITICAL RULES:
-- Base your analysis on the live investigation evidence gathered below.
-- NEVER output fake or placeholder action blocks in conversational prose.
-- If no action is needed (e.g. benign deprecation warnings), recommend no action.
-
-AUTONOMOUS SRE INVESTIGATION EVIDENCE:
-{evidence_text}
-
-CURRENT CLUSTER STATE:
-{cluster_context}
-"""
-
-        full_prompt = f"""{system_prompt}
-
-{history_context}User: {req.context}"""
+        full_prompt = build_stream_prompt(req.context, evidence_text, cluster_context, history_context)
 
         # 4. Stream tokens from LLM
         full_response = []

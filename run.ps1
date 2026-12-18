@@ -118,6 +118,7 @@ function Help-Target {
     Write-Host "  typecheck         Type-check backend (mypy) and frontend (tsc)"
     Write-Host "  test              Run backend (unittest + coverage) and frontend (vitest) tests"
     Write-Host "  check             Run every check CI runs"
+    Write-Host "  eval [args]       Run the SRE eval scenarios against the cluster (e.g. eval --llm)"
 }
 
 function ClusterUp-Target {
@@ -339,6 +340,14 @@ function Test-Target {
     Write-Success "Tests passed."
 }
 
+function Eval-Target {
+    Write-Header "Running SRE Evals"
+    if (-not $env:KUBE_CONTEXT) { $env:KUBE_CONTEXT = "K8Pilot" }
+    $evalArgs = @("-m", "evals.run")
+    if ($ArgsList) { $evalArgs += $ArgsList }
+    Invoke-Checked "backend" (Get-BackendPython) $evalArgs
+}
+
 # Main Command Dispatcher
 switch ($Command.ToLower()) {
     "help"             { Help-Target }
@@ -362,6 +371,7 @@ switch ($Command.ToLower()) {
     "typecheck"        { Typecheck-Target }
     "test"             { Test-Target }
     "check"            { Lint-Target; Typecheck-Target; Test-Target }
+    "eval"             { Eval-Target }
     default {
         Write-ErrorMsg "Unknown command: '$Command'"
         Write-Host ""

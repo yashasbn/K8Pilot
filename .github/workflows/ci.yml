@@ -152,6 +152,9 @@ jobs:
         run: nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > ../backend.log 2>&1 &
       - name: Run smoke test
         run: python scripts/e2e_smoke.py
+      - name: Evaluate investigation evidence
+        working-directory: backend
+        run: python -m evals.run --min-evidence 1
       - name: Backend log
         if: always()
         run: cat backend.log
