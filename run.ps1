@@ -101,14 +101,14 @@ function Help-Target {
     Write-Host "  setup             Check and install all Windows dependencies using Chocolatey"
     Write-Host "  cluster-up        Create and start minikube cluster with 'K8Pilot' profile"
     Write-Host "  cluster-down      Stop and delete minikube cluster"
-    Write-Host "  infra-up          Start local DB and Redis containers using Docker Compose"
-    Write-Host "  infra-down        Stop local DB and Redis containers"
+    Write-Host "  infra-up          Start local PostgreSQL, Redis, and Ollama containers"
+    Write-Host "  infra-down        Stop the Docker Compose stack"
     Write-Host "  monitoring        Install Prometheus + Grafana stack inside the cluster"
     Write-Host "  logs              Install Loki log aggregation inside the cluster"
     Write-Host "  port-forward      Port-forward Grafana (3000) and Prometheus (9090)"
     Write-Host "  backend           Install dependencies and run FastAPI backend locally"
     Write-Host "  frontend          Install dependencies and run Vite frontend locally"
-    Write-Host "  dev               Start DB/Redis and run both backend and frontend"
+    Write-Host "  dev               Start the full local stack with its Minikube cluster"
     Write-Host "  deploy-sample     Deploy sample applications to test metrics"
     Write-Host "  tunnel            Run minikube tunnel (allows LoadBalancer access)"
     Write-Host "  dashboard         Open minikube Kubernetes dashboard"
@@ -118,39 +118,28 @@ function Help-Target {
 function ClusterUp-Target {
     Write-Header "Starting Minikube Cluster"
     minikube start --profile K8Pilot --driver docker --addons metrics-server --apiserver-port=8443
+    if ($LASTEXITCODE -ne 0) { throw "Minikube failed to start (exit $LASTEXITCODE)." }
     Write-Success "Minikube cluster 'K8Pilot' is ready"
-    
-    Write-Info "Generating Docker-compatible kubeconfig..."
-    if (-not (Test-Path "infra/docker")) {
-        New-Item -ItemType Directory -Force -Path "infra/docker" | Out-Null
-    }
-    
-    try {
-        # Get minikube container IP on its Docker network (avoids host.docker.internal IPv6 issues)
-        $minikubeIP = (minikube ip --profile K8Pilot).Trim()
-        # Flatten kubeconfig (embeds certs) and point to minikube container IP on port 8443
-        (kubectl config view --flatten --raw) -replace "https://127.0.0.1:\d+", "https://${minikubeIP}:8443" | Set-Content -Path "infra/docker/kube-config.yaml" -Encoding UTF8
-        Write-Success "Generated Docker-compatible kubeconfig at infra/docker/kube-config.yaml (API server: ${minikubeIP}:8443)"
-    } catch {
-        Write-Warning "Failed to generate Docker-compatible kubeconfig automatically. You may need to generate it manually."
-    }
 }
 
 function ClusterDown-Target {
     Write-Header "Deleting Minikube Cluster"
     minikube delete --profile K8Pilot
+    if ($LASTEXITCODE -ne 0) { throw "Minikube failed to delete the cluster (exit $LASTEXITCODE)." }
     Write-Success "Minikube cluster deleted"
 }
 
 function InfraUp-Target {
     Write-Header "Starting Local Infrastructure (Postgres, Redis, Ollama)"
-    docker compose up -d
-    Write-Success "PostgreSQL on :5432, Redis on :6379, Ollama on :11434"
+    docker compose up -d postgres redis ollama
+    if ($LASTEXITCODE -ne 0) { throw "Docker Compose failed to start infrastructure (exit $LASTEXITCODE)." }
+    Write-Success "Local infrastructure started"
 }
 
 function InfraDown-Target {
     Write-Header "Stopping Local Infrastructure"
     docker compose down
+    if ($LASTEXITCODE -ne 0) { throw "Docker Compose failed to stop infrastructure (exit $LASTEXITCODE)." }
     Write-Success "Infrastructure stopped"
 }
 
@@ -227,33 +216,36 @@ function Frontend-Target {
 
 function Dev-Target {
     Write-Header "Launching Full Dev Environment"
-
-    # ── Phase 1: Minikube Cluster ──────────────────────────────────────
-    Write-Info "Phase 1/3: Starting Minikube cluster..."
     ClusterUp-Target
 
-    # ── Phase 2: Docker Compose ────────────────────────────────────────
-    Write-Info "Phase 2/3: Starting Docker Compose services..."
-    docker compose up -d --build
-    Write-Success "Docker Compose services started"
+    Write-Info "Generating a kubeconfig for the K8Pilot context..."
+    $minikubeIP = minikube ip --profile K8Pilot
+    if ($LASTEXITCODE -ne 0 -or -not $minikubeIP) { throw "Could not get the Minikube address." }
+    $kubeconfig = kubectl config view --context K8Pilot --minify --flatten --raw
+    if ($LASTEXITCODE -ne 0 -or -not $kubeconfig) { throw "Could not export the K8Pilot context." }
+    $configPath = Join-Path $PSScriptRoot "infra/docker/kube-config.local.yaml"
+    $kubeconfig | Set-Content -Path $configPath -Encoding UTF8
+    kubectl --kubeconfig $configPath config set-cluster K8Pilot --server="https://$($minikubeIP.Trim()):8443"
+    if ($LASTEXITCODE -ne 0) { throw "Could not configure the Minikube API endpoint." }
 
-    # ── Phase 3: Connect backend to Minikube network ───────────────────
-    Write-Info "Phase 3/3: Connecting backend container to Minikube network..."
-    $minikubeNetwork = "K8Pilot"
-    $backendContainer = (docker compose ps -q backend 2>$null)
-    if ($backendContainer) {
-        try {
-            docker network connect $minikubeNetwork $backendContainer 2>$null
-            Write-Success "Backend container connected to '$minikubeNetwork' network"
-        } catch {
-            Write-Warning "Could not connect backend to minikube network (may already be connected)"
+    $previousToken = $env:K8PILOT_API_TOKEN
+    try {
+        if (-not $previousToken) {
+            $tokenBytes = New-Object byte[] 32
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            try {
+                $rng.GetBytes($tokenBytes)
+                $env:K8PILOT_API_TOKEN = [Convert]::ToBase64String($tokenBytes)
+            } finally {
+                $rng.Dispose()
+            }
         }
-    } else {
-        Write-Warning "Backend container not found. You may need to run 'docker compose up -d' again."
+        docker compose -f docker-compose.yml -f docker-compose.cluster.yml up -d --build --wait
+        if ($LASTEXITCODE -ne 0) { throw "Docker Compose failed to start the application (exit $LASTEXITCODE)." }
+    } finally {
+        $env:K8PILOT_API_TOKEN = $previousToken
     }
-
-    Write-Host ""
-    Write-Success "Full development environment is ready!"
+    Write-Success "Docker Compose services started"
     Write-Host "  Frontend:   http://localhost:5173" -ForegroundColor Cyan
     Write-Host "  Backend:    http://localhost:8000" -ForegroundColor Cyan
     Write-Host "  API Docs:   http://localhost:8000/docs" -ForegroundColor Cyan
@@ -267,10 +259,10 @@ function DeploySample-Target {
     Write-Header "Deploying Sample Workloads to Kubernetes"
     # Run commands and suppress errors if already deployed
     try {
-        kubectl create deployment nginx-test --image=nginx:alpine --replicas=3 2>$null
+        kubectl --context K8Pilot create deployment nginx-test --image=nginx:alpine --replicas=3 2>$null
     } catch {}
     try {
-        kubectl create deployment stress-test --image=polinux/stress --replicas=1 -- stress --cpu 1 --timeout 300s 2>$null
+        kubectl --context K8Pilot create deployment stress-test --image=polinux/stress --replicas=1 -- stress --cpu 1 --timeout 300s 2>$null
     } catch {}
     Write-Success "Sample workloads deployed to 'default' namespace."
 }
@@ -287,8 +279,8 @@ function Dashboard-Target {
 
 function Clean-Target {
     Write-Header "Cleaning Up Resources"
-    ClusterDown-Target
     InfraDown-Target
+    ClusterDown-Target
     Write-Success "Clean up complete."
 }
 

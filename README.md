@@ -17,100 +17,40 @@ Running the full K8Pilot stack locally requires a minimum amount of disk space a
 
 ## Prerequisites
 
-### macOS/Linux
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/)
-- [minikube](https://minikube.sigs.k8s.io/docs/start/) (`brew install minikube`)
-- [kubectl](https://kubernetes.io/docs/tasks/tools/) (`brew install kubectl`)
-- [Helm](https://helm.sh/docs/intro/install/) (`brew install helm`)
-- [Python 3.12+](https://www.python.org/)
-- [Node.js 20+](https://nodejs.org/)
-- [Ollama](https://ollama.ai/) (for AI features)
+- Docker Engine 28+ with the [Docker Compose plugin](https://docs.docker.com/compose/install/). On Windows and macOS, use Docker Desktop in Linux container mode or, on macOS, Colima.
+- [Minikube](https://minikube.sigs.k8s.io/docs/start/) and [kubectl](https://kubernetes.io/docs/tasks/tools/).
+- GNU Make and OpenSSL on macOS/Linux, or Windows PowerShell on Windows.
+- [Helm](https://helm.sh/docs/intro/install/) only if installing the optional in-cluster monitoring stack.
 
-### Windows
-For Windows, all prerequisites can be automatically checked and installed using Chocolatey with the built-in setup target (see below). If you prefer manual installation:
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/)
-- [minikube](https://minikube.sigs.k8s.io/docs/start/) (`choco install minikube`)
-- [kubectl](https://kubernetes.io/docs/tasks/tools/) (`choco install kubernetes-cli`)
-- [Helm](https://helm.sh/docs/intro/install/) (`choco install kubernetes-helm`)
-- [Python 3.12+](https://www.python.org/) (`choco install python3`)
-- [Node.js 20+](https://nodejs.org/) (`choco install nodejs`)
-- [Ollama](https://ollama.ai/) (`choco install ollama`)
+Python, Node.js, and Ollama run in containers for the quick start. On Windows, `.\run.ps1 setup` can install prerequisites using Chocolatey.
 
 ## Quick Start
 
 ### macOS/Linux
 
 ```bash
-# 1. Spin up the K8s cluster (4 CPU, 8GB RAM)
-make cluster-up
-
-# 2. Install monitoring (Prometheus + Grafana)
-make monitoring
-
-# 3. Start local databases (PostgreSQL + Redis)
-make infra-up
-
-# 4. Port-forward monitoring services
-make port-forward
-
-# 5. Start backend (terminal 1)
-make backend
-
-# 6. Start frontend (terminal 2)
-make frontend
-
-# 7. Deploy test workloads
+make dev
+# Optional: deploy test workloads
 make deploy-sample
 ```
 
-### Windows (Docker Compose - Recommended)
-
-To avoid installing Python, Node.js, and other host dependencies directly on your machine, you can run the entire stack inside Docker.
-
-#### Docker Desktop DNS Configuration (Required)
-
-Before first run, configure Docker Desktop to use public DNS servers to avoid image pull failures:
-
-1. Open **Docker Desktop → Settings → Docker Engine**
-2. Add the `dns` field to the JSON config:
-   ```json
-   {
-     "builder": {
-       "gc": {
-         "defaultKeepStorage": "20GB",
-         "enabled": true
-       }
-     },
-     "experimental": false,
-     "dns": [
-       "8.8.8.8",
-       "8.8.4.4"
-     ]
-   }
-   ```
-3. Click **Apply & Restart**
-
-#### Launch Everything
-
-A single command starts Minikube, all Docker services, and connects the backend to the cluster:
+### Windows
 
 ```powershell
 .\run.ps1 dev
-```
-
-This will:
-1. Start a Minikube cluster (`K8Pilot` profile) with the Docker driver
-2. Generate a container-compatible kubeconfig at `infra/docker/kube-config.yaml`
-3. Build & start all Docker Compose services (Postgres, Redis, Ollama, Prometheus, Backend, Frontend)
-4. Connect the backend container to the Minikube Docker network
-
-The first startup will automatically download the `llama3.2:1b` AI model (~1.3 GB) inside the Ollama container, which may take a few minutes.
-
-#### Deploy Sample Workloads
-
-```powershell
+# Optional: deploy test workloads
 .\run.ps1 deploy-sample
 ```
+
+Both commands start the `K8Pilot` Minikube profile with the Docker driver, export only that context to the ignored `infra/docker/kube-config.local.yaml`, and start the same Compose stack. Keep the generated kubeconfig private; it contains cluster credentials. Run `docker compose up -d --build` instead if you only need the app without a Kubernetes cluster.
+
+On the first run, Ollama downloads `llama3` (~4.7 GB). To use a smaller model or avoid a conflicting PostgreSQL port, set `OLLAMA_MODEL=llama3.2:1b` or `K8PILOT_DB_PORT=15432` in an untracked root `.env` before starting. Check `docker compose logs ollama` if the model is not yet available.
+
+### Local security and alerts
+
+The development stack publishes ports only on IPv4 loopback. The cluster-enabled launchers generate a token for the backend API and pass it to the frontend's server-side proxy, not to the browser. To call the backend API directly, export your own `K8PILOT_API_TOKEN` before launching and supply it as a bearer token. The frontend trusts local users; don't publish its ports or proxy it to an untrusted network. A shared deployment needs per-user authentication and permissions, and a least-privilege Kubernetes identity.
+
+To enable incident notifications, set `INCIDENT_WEBHOOK_URL` in the untracked root `.env` and rerun the dev command. Use an HTTPS URL for a trusted Slack, Discord, or compatible receiver: the backend sends incident titles, messages, and namespaces. The UI can test the configured webhook but never reads or changes its URL. Keep auto-healing off unless you want K8Pilot to modify workloads. Incidents recorded before cluster and resource identities were tracked can still be dismissed; rescan the originating cluster to remediate a current occurrence.
 
 ## Access Points
 
@@ -141,11 +81,17 @@ K8Pilot/
 │   ├── kind/             # Kind cluster config
 │   ├── helm/             # Helm values for monitoring
 │   └── docker/           # Additional Dockerfiles
-├── docker-compose.yml    # Local PostgreSQL + Redis
+├── docker-compose.yml    # Local application and dependencies
 └── Makefile              # All dev commands
 ```
 
 ## Development
+
+Run the backend regression tests against a running Compose stack:
+
+```shell
+docker compose exec -T backend python -m unittest discover -s tests -v
+```
 
 ### macOS/Linux
 ```bash

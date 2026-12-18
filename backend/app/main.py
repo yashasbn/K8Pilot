@@ -1,6 +1,10 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from hmac import compare_digest
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Security
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api import cluster, metrics, ai, health, actions, audit, incidents
 from app.core.config import settings
@@ -26,19 +30,38 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],  # Vite dev server
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "backend"])
+
+
+def require_api_token(
+    credentials: HTTPAuthorizationCredentials | None = Security(HTTPBearer(auto_error=False)),
+) -> None:
+    expected = settings.k8pilot_api_token.get_secret_value()
+    if expected and (
+        credentials is None or not compare_digest(credentials.credentials.encode(), expected.encode())
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing API token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+api = APIRouter(prefix="/api", dependencies=[Depends(require_api_token)])
+api.include_router(cluster.router)
+api.include_router(metrics.router)
+api.include_router(ai.router)
+api.include_router(actions.router)
+api.include_router(audit.router)
+api.include_router(incidents.router)
 
 app.include_router(health.router)
-app.include_router(cluster.router, prefix="/api")
-app.include_router(metrics.router, prefix="/api")
-app.include_router(ai.router, prefix="/api")
-app.include_router(actions.router, prefix="/api")
-app.include_router(audit.router, prefix="/api")
-app.include_router(incidents.router, prefix="/api")
+app.include_router(api)
 
 
 @app.get("/")

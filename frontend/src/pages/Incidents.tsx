@@ -54,7 +54,6 @@ export default function Incidents() {
   const [namespaceFilter, setNamespaceFilter] = useState<string>('_all')
   const [search, setSearch] = useState<string>('')
   const [actionSuccessMsg, setActionSuccessMsg] = useState<string | null>(null)
-  const [webhookUrl, setWebhookUrl] = useState<string>('')
 
   // Fetch stats
   const { data: stats, refetch: refetchStats } = useQuery({
@@ -66,20 +65,7 @@ export default function Incidents() {
   // Fetch monitor settings
   const { data: settings, refetch: refetchSettings } = useQuery({
     queryKey: ['incident-settings'],
-    queryFn: () =>
-      axios.get('/api/incidents/settings').then((r) => {
-        if (r.data?.webhook_url !== undefined) setWebhookUrl(r.data.webhook_url)
-        return r.data
-      }),
-  })
-
-  const saveWebhookMutation = useMutation({
-    mutationFn: () => axios.post('/api/incidents/settings', { webhook_url: webhookUrl }),
-    onSuccess: () => {
-      refetchSettings()
-      setActionSuccessMsg('Alerting webhook URL saved.')
-      setTimeout(() => setActionSuccessMsg(null), 4000)
-    },
+    queryFn: () => axios.get('/api/incidents/settings').then((r) => r.data),
   })
 
   const testWebhookMutation = useMutation({
@@ -102,6 +88,7 @@ export default function Incidents() {
   // Fetch incidents list
   const {
     data: incidents = [],
+    isError,
     isLoading,
     isFetching,
     refetch: refetchIncidents,
@@ -109,7 +96,7 @@ export default function Incidents() {
     queryKey: ['incidents', statusFilter, severityFilter, namespaceFilter],
     queryFn: () => {
       const params = new URLSearchParams()
-      if (statusFilter !== 'all') params.append('status', statusFilter)
+      params.append('status', statusFilter)
       if (severityFilter !== 'all') params.append('severity', severityFilter)
       if (namespaceFilter !== '_all') params.append('namespace', namespaceFilter)
       params.append('limit', '100')
@@ -166,6 +153,10 @@ export default function Incidents() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['incidents'] })
       queryClient.invalidateQueries({ queryKey: ['incident-stats'] })
+    },
+    onError: (err: unknown) => {
+      const message = axios.isAxiosError(err) ? err.response?.data?.detail : null
+      alert(message || 'Failed to dismiss the incident')
     },
   })
 
@@ -335,24 +326,13 @@ export default function Incidents() {
           <Bell size={14} className="text-blue-400" />
           <span>Alerting Webhook (Slack / Discord):</span>
         </div>
-        <input
-          type="url"
-          value={webhookUrl}
-          onChange={(e) => setWebhookUrl(e.target.value)}
-          placeholder="https://hooks.slack.com/services/... or Discord webhook URL"
-          className="flex-1 w-full bg-gray-950 border border-gray-800 rounded-lg px-3 py-1.5 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500 font-mono"
-        />
+        <p className="flex-1 text-xs text-gray-400">
+          {settings?.webhook_configured ? 'Configured on the backend' : 'Set INCIDENT_WEBHOOK_URL on the backend to enable alerts.'}
+        </p>
         <div className="flex items-center gap-2 shrink-0">
           <button
-            onClick={() => saveWebhookMutation.mutate()}
-            disabled={saveWebhookMutation.isPending}
-            className="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-medium border border-gray-700 transition disabled:opacity-50"
-          >
-            Save
-          </button>
-          <button
             onClick={() => testWebhookMutation.mutate()}
-            disabled={testWebhookMutation.isPending || !webhookUrl.trim()}
+            disabled={testWebhookMutation.isPending || !settings?.webhook_configured}
             className="px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 text-xs font-medium border border-blue-500/30 transition disabled:opacity-50"
           >
             Test
@@ -430,17 +410,18 @@ export default function Incidents() {
             <RefreshCw size={24} className="animate-spin mx-auto mb-2 text-blue-500" />
             Analyzing cluster health and querying incident database...
           </div>
+        ) : isError ? (
+          <div role="alert" className="p-12 text-center text-red-400 text-xs bg-gray-900 border border-gray-800 rounded-xl">
+            Could not load incidents. Refresh to try again.
+          </div>
         ) : filteredIncidents.length === 0 ? (
           <div className="p-12 text-center bg-gray-900 border border-gray-800 rounded-xl">
             <div className="w-12 h-12 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 flex items-center justify-center mx-auto mb-3">
               <ShieldCheck size={24} />
             </div>
             <h3 className="text-sm font-semibold text-gray-200">
-              Cluster is Healthy
+              No matching incidents
             </h3>
-            <p className="text-xs text-gray-400 mt-1 max-w-sm mx-auto">
-              No matching incidents found for the selected filter criteria. Workloads are running normally.
-            </p>
           </div>
         ) : (
           filteredIncidents.map((inc) => {
