@@ -128,6 +128,10 @@ export default function Incidents() {
       setActionSuccessMsg(`Scan complete: ${count} anomal${count === 1 ? 'y' : 'ies'} detected.`)
       setTimeout(() => setActionSuccessMsg(null), 5000)
     },
+    onError: (err: unknown) => {
+      const message = axios.isAxiosError(err) ? err.response?.data?.detail : null
+      alert(message || 'Failed to scan the cluster')
+    },
   })
 
   // Mutation: Toggle Auto-Heal setting
@@ -395,7 +399,7 @@ export default function Incidents() {
             className="bg-gray-950 border border-gray-800 rounded-lg px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-blue-500"
           >
             <option value="_all">All Namespaces</option>
-            {namespaces?.map((ns: string) => (
+            {namespaces?.namespaces?.map((ns: string) => (
               <option key={ns} value={ns}>
                 {ns}
               </option>

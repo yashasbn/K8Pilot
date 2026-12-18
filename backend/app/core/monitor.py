@@ -28,6 +28,10 @@ monitor_settings = {
 _monitor_task: Optional[asyncio.Task] = None
 
 
+class ClusterScanError(Exception):
+    """The cluster could not be scanned."""
+
+
 async def send_webhook_notification(
     title: str,
     message: str,
@@ -80,15 +84,18 @@ def _extract_workload_owner(pod) -> Dict[str, str]:
 async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
     """Scan cluster pods and events for critical failures and persist incidents."""
     if not is_k8s_available():
-        return []
+        raise ClusterScanError("No Kubernetes cluster configured.")
 
     anomalies: List[Dict[str, Any]] = []
     try:
         v1 = get_k8s_client()
-        pods = v1.list_pod_for_all_namespaces().items
+        response = await asyncio.to_thread(
+            v1.list_pod_for_all_namespaces, _request_timeout=(3, 10)
+        )
+        pods = response.items
     except Exception as e:
-        logger.error(f"Failed to list pods for anomaly detection: {e}")
-        return []
+        logger.exception("Failed to list pods for anomaly detection")
+        raise ClusterScanError("Could not scan the Kubernetes cluster.") from e
 
     for pod in pods:
         ns = pod.metadata.namespace
@@ -342,9 +349,11 @@ async def execute_self_healing(
             v1 = get_k8s_client()
 
             if target_kind == "Deployment":
-                apps.patch_namespaced_deployment(
+                await asyncio.to_thread(
+                    apps.patch_namespaced_deployment,
                     name=target_name,
                     namespace=namespace,
+                    _request_timeout=(3, 10),
                     body={
                         "spec": {
                             "template": {
@@ -361,9 +370,11 @@ async def execute_self_healing(
                 success = True
 
             elif target_kind == "Statefulset":
-                apps.patch_namespaced_stateful_set(
+                await asyncio.to_thread(
+                    apps.patch_namespaced_stateful_set,
                     name=target_name,
                     namespace=namespace,
+                    _request_timeout=(3, 10),
                     body={
                         "spec": {
                             "template": {
@@ -380,9 +391,11 @@ async def execute_self_healing(
                 success = True
 
             elif target_kind == "Daemonset":
-                apps.patch_namespaced_daemon_set(
+                await asyncio.to_thread(
+                    apps.patch_namespaced_daemon_set,
                     name=target_name,
                     namespace=namespace,
+                    _request_timeout=(3, 10),
                     body={
                         "spec": {
                             "template": {
@@ -401,14 +414,20 @@ async def execute_self_healing(
             else:
                 # Direct Pod restart: delete pod so replicaset or cluster recreates it
                 pod_to_del = details.get("pod_name") or target_name
-                v1.delete_namespaced_pod(name=pod_to_del, namespace=namespace)
+                await asyncio.to_thread(
+                    v1.delete_namespaced_pod, name=pod_to_del, namespace=namespace,
+                    _request_timeout=(3, 10),
+                )
                 heal_message = f"Deleted crashed Pod '{pod_to_del}' in namespace '{namespace}' to trigger recreation"
                 success = True
 
         elif action == "delete_pod":
             v1 = get_k8s_client()
             pod_to_del = details.get("pod_name") or target_name
-            v1.delete_namespaced_pod(name=pod_to_del, namespace=namespace)
+            await asyncio.to_thread(
+                v1.delete_namespaced_pod, name=pod_to_del, namespace=namespace,
+                _request_timeout=(3, 10),
+            )
             heal_message = f"Deleted failed Pod '{pod_to_del}' in namespace '{namespace}'"
             success = True
 
@@ -469,6 +488,8 @@ async def background_monitor_worker():
         try:
             interval = monitor_settings.get("scan_interval_seconds", 30)
             await asyncio.sleep(interval)
+            if not is_k8s_available():
+                continue
             async with AsyncSessionLocal() as session:
                 await scan_cluster_for_anomalies(session)
         except asyncio.CancelledError:

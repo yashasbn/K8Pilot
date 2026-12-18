@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.monitor import (
+    ClusterScanError,
     execute_self_healing,
     scan_cluster_for_anomalies,
     send_webhook_notification,
@@ -107,7 +108,10 @@ async def get_incident_stats(db: AsyncSession = Depends(get_db)):
 @router.post("/scan")
 async def trigger_scan(db: AsyncSession = Depends(get_db)):
     """Trigger an immediate scan for cluster anomalies."""
-    anomalies = await scan_cluster_for_anomalies(db)
+    try:
+        anomalies = await scan_cluster_for_anomalies(db)
+    except ClusterScanError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     return {
         "status": "success",
         "anomalies_detected": len(anomalies),
