@@ -21,12 +21,15 @@ manifests: |
           - name: api
             image: busybox:1.36
             command: ["sh", "-c", "echo 'starting api'; echo 'FATAL: required environment variable DATABASE_URL is not set' >&2; exit 1"]
-fault_reasons: [CrashLoopBackOff]
+# The kubelet does not always surface the CrashLoopBackOff waiting reason; between
+# restarts the container can stay terminated with reason Error. A restart proves the loop.
+fault_reasons: [CrashLoopBackOff, Error]
+min_restarts: 1
 question: Why does the deployment api in namespace {namespace} keep restarting?
 expected:
   # Each group is any-of; every group must match. Matched case-insensitively.
   evidence:
-    - [CrashLoopBackOff]
+    - [CrashLoopBackOff, Back-off restarting failed container]
     - [DATABASE_URL]
   root_cause:
     - [DATABASE_URL]

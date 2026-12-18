@@ -104,17 +104,30 @@ def _wait_for_fault(scenario: Scenario, timeout_s: int) -> Fault:
     ns = scenario.namespace()
     wanted = set(scenario.fault_reasons)
     deadline = time.monotonic() + timeout_s
+    observations: list[str] = []
     while time.monotonic() < deadline:
         pods = v1.list_namespaced_pod(ns, label_selector=f"app={scenario.deployment}").items
+        observations = []
         for pod in pods:
+            observations.append(f"{pod.metadata.name}: {pod.status.phase}")
             for cs in pod.status.container_statuses or []:
-                waiting = cs.state.waiting
-                states = [waiting, cs.state.terminated, cs.last_state.terminated if cs.last_state else None]
-                matched = next((state for state in states if state is not None and state.reason in wanted), None)
-                if matched:
-                    return Fault(pod=pod.metadata.name, reason=matched.reason, message=matched.message or "")
+                states = [cs.state.waiting, cs.state.terminated, cs.last_state.terminated if cs.last_state else None]
+                if (cs.restart_count or 0) >= scenario.min_restarts:
+                    matched = next((s for s in states if s is not None and s.reason in wanted), None)
+                    if matched:
+                        return Fault(pod=pod.metadata.name, reason=matched.reason, message=matched.message or "")
+                observations.append(f"{cs.name}: restarts={cs.restart_count or 0}")
+                for state in states:
+                    if state and state.reason:
+                        observations.append(f"{cs.name}: {state.reason}: {state.message or '(no message)'}")
         time.sleep(3)
-    raise TimeoutError(f"{scenario.id}: fault {sorted(wanted)} did not appear within {timeout_s}s")
+    try:
+        events = v1.list_namespaced_event(ns, field_selector="type=Warning").items
+        observations.extend(f"{event.reason}: {event.message}" for event in events[-5:])
+    except ApiException as exc:
+        observations.append(f"Could not list warning events: HTTP {exc.status} {exc.reason}")
+    detail = "; ".join(observations) or "No matching pods or warning events"
+    raise TimeoutError(f"{scenario.id}: fault {sorted(wanted)} did not appear within {timeout_s}s. Observed: {detail}")
 
 
 # ── Agent execution ──────────────────────────────────────────────────────────

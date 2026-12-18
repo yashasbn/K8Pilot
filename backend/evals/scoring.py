@@ -34,6 +34,7 @@ class Scenario:
     evidence: Groups
     root_cause: Groups
     description: str = ""
+    min_restarts: int = 0
     namespace_suffix: str = field(default_factory=lambda: uuid4().hex)
 
     def namespace(self) -> str:
@@ -78,6 +79,7 @@ def load_scenario(path: Path) -> Scenario:
         deployment=data["deployment"],
         manifests=data["manifests"],
         fault_reasons=[str(r) for r in data["fault_reasons"]],
+        min_restarts=int(data.get("min_restarts", 0)),
         question=data["question"],
         evidence=_groups(expected.get("evidence"), path, "evidence"),
         root_cause=_groups(expected.get("root_cause"), path, "root_cause"),

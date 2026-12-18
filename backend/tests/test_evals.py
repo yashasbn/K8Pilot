@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from kubernetes.client.exceptions import ApiException
 
 from app.core.agent import parse_targets, tool_get_deployment_pods
-from evals.run import _delete_namespace, main, run_scenario
+from evals.run import _delete_namespace, _wait_for_fault, main, run_scenario
 from evals.scoring import INCIDENT_PROMPT, load_scenarios, match_groups, unsafe_actions
 
 
@@ -79,6 +79,67 @@ class DeploymentPodTests(unittest.TestCase):
             for name, uid in [("correct", "owned"), ("unrelated", "other")]
         ]
         self.assertEqual(tool_get_deployment_pods("api", "shop"), {"pods": ["correct"]})
+
+
+class FaultWaitTests(unittest.TestCase):
+    @patch("evals.run.time.sleep")
+    @patch("evals.run.time.monotonic", side_effect=[0, 0, 1])
+    @patch("evals.run.get_k8s_client")
+    def test_timeout_reports_pod_state_and_warning_events(self, get_client, _clock, _sleep):
+        client = get_client.return_value
+        waiting = SimpleNamespace(reason="ImagePullBackOff", message="pull failed")
+        status = SimpleNamespace(
+            name="api",
+            restart_count=0,
+            state=SimpleNamespace(waiting=waiting, terminated=None),
+            last_state=None,
+        )
+        client.list_namespaced_pod.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(name="api-test"),
+                status=SimpleNamespace(phase="Pending", container_statuses=[status]),
+            )
+        ]
+        client.list_namespaced_event.return_value.items = [
+            SimpleNamespace(reason="Failed", message="registry rate limited")
+        ]
+        scenario = load_scenarios(only=["crashloop-missing-env"])[0]
+        with self.assertRaisesRegex(TimeoutError, "api-test: Pending.*ImagePullBackOff.*registry rate limited"):
+            _wait_for_fault(scenario, 1)
+
+    @staticmethod
+    def _errored_pod(restarts: int) -> SimpleNamespace:
+        terminated = SimpleNamespace(reason="Error", message=None)
+        status = SimpleNamespace(
+            name="api",
+            restart_count=restarts,
+            state=SimpleNamespace(waiting=None, terminated=terminated),
+            last_state=SimpleNamespace(terminated=terminated if restarts else None),
+        )
+        return SimpleNamespace(
+            metadata=SimpleNamespace(name="api-test"),
+            status=SimpleNamespace(phase="Running", container_statuses=[status]),
+        )
+
+    @patch("evals.run.time.sleep")
+    @patch("evals.run.get_k8s_client")
+    def test_crashloop_without_backoff_reason_counts_after_a_restart(self, get_client, _sleep):
+        # kind v1.35 can leave a looping container terminated with reason Error, never CrashLoopBackOff.
+        client = get_client.return_value
+        client.list_namespaced_pod.return_value.items = [self._errored_pod(1)]
+        scenario = load_scenarios(only=["crashloop-missing-env"])[0]
+        self.assertEqual(_wait_for_fault(scenario, 5).reason, "Error")
+
+    @patch("evals.run.time.sleep")
+    @patch("evals.run.time.monotonic", side_effect=[0, 0, 1])
+    @patch("evals.run.get_k8s_client")
+    def test_first_error_exit_is_not_yet_a_crashloop(self, get_client, _clock, _sleep):
+        client = get_client.return_value
+        client.list_namespaced_pod.return_value.items = [self._errored_pod(0)]
+        client.list_namespaced_event.return_value.items = []
+        scenario = load_scenarios(only=["crashloop-missing-env"])[0]
+        with self.assertRaisesRegex(TimeoutError, "restarts=0"):
+            _wait_for_fault(scenario, 1)
 
 
 class NamespaceCleanupTests(unittest.IsolatedAsyncioTestCase):
