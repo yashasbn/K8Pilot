@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
-from sqlalchemy import func, select, update
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.monitor import (
+    ClusterHealConflict,
+    ClusterScanError,
     execute_self_healing,
     scan_cluster_for_anomalies,
     send_webhook_notification,
@@ -23,9 +27,10 @@ class HealRequest(BaseModel):
 
 
 class MonitorSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     auto_heal_enabled: Optional[bool] = None
     scan_interval_seconds: Optional[int] = None
-    webhook_url: Optional[str] = None
 
 
 @router.get("")
@@ -107,7 +112,10 @@ async def get_incident_stats(db: AsyncSession = Depends(get_db)):
 @router.post("/scan")
 async def trigger_scan(db: AsyncSession = Depends(get_db)):
     """Trigger an immediate scan for cluster anomalies."""
-    anomalies = await scan_cluster_for_anomalies(db)
+    try:
+        anomalies = await scan_cluster_for_anomalies(db)
+    except ClusterScanError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     return {
         "status": "success",
         "anomalies_detected": len(anomalies),
@@ -129,6 +137,8 @@ async def heal_incident_endpoint(
             initiated_by=req.initiated_by,
         )
         return result
+    except ClusterHealConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -150,7 +160,7 @@ async def dismiss_incident(
 
     incident.status = "dismissed"
     details = dict(incident.details or {})
-    details["dismissed_at"] = func.now()
+    details["dismissed_at"] = datetime.now(timezone.utc).isoformat()
     details["resolution_note"] = "Dismissed by user"
     incident.details = details
 
@@ -161,7 +171,7 @@ async def dismiss_incident(
 @router.get("/settings")
 async def get_monitor_settings():
     """Get background monitor and auto-heal configuration."""
-    return monitor_settings
+    return {**monitor_settings, "webhook_configured": bool(settings.incident_webhook_url)}
 
 
 @router.post("/settings")
@@ -171,17 +181,14 @@ async def update_monitor_settings(update_data: MonitorSettingsUpdate):
         monitor_settings["auto_heal_enabled"] = update_data.auto_heal_enabled
     if update_data.scan_interval_seconds is not None:
         monitor_settings["scan_interval_seconds"] = max(5, update_data.scan_interval_seconds)
-    if update_data.webhook_url is not None:
-        monitor_settings["webhook_url"] = update_data.webhook_url.strip()
-
-    return monitor_settings
+    return await get_monitor_settings()
 
 
 @router.post("/test-webhook")
 async def test_webhook():
     """Send a test notification to the configured webhook URL."""
-    if not (monitor_settings.get("webhook_url") or "").strip():
-        raise HTTPException(status_code=400, detail="No webhook_url configured")
+    if not settings.incident_webhook_url:
+        raise HTTPException(status_code=400, detail="No incident webhook configured on the backend")
     ok = await send_webhook_notification(
         title="K8Pilot Test Alert",
         message="This is a test notification from K8Pilot Incident Command Center.",

@@ -1,0 +1,20 @@
+services:
+  backend:
+    environment:
+      KUBECONFIG: /root/.kube/config
+      K8PILOT_API_TOKEN: ${K8PILOT_API_TOKEN:?Run the K8Pilot dev command or set K8PILOT_API_TOKEN}
+    volumes:
+      - type: bind
+        source: ./infra/docker/kube-config.local.yaml
+        target: /root/.kube/config
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - default
+      - minikube
+
+networks:
+  minikube:
+    external: true
+    name: K8Pilot

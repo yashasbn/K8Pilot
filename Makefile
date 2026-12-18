@@ -1,5 +1,7 @@
 .PHONY: help cluster-up cluster-down infra-up infra-down monitoring logs backend frontend dev clean
 
+cluster_compose = docker compose -f docker-compose.yml -f docker-compose.cluster.yml
+
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
@@ -13,11 +15,10 @@ cluster-up: ## Create minikube cluster
 cluster-down: ## Delete minikube cluster
 	minikube delete --profile K8Pilot
 
-infra-up: ## Start PostgreSQL and Redis (Docker Compose)
-	docker compose up -d
-	@echo "✓ PostgreSQL on :5432, Redis on :6379"
+infra-up: ## Start PostgreSQL, Redis and Ollama (Docker Compose)
+	docker compose up -d postgres redis ollama
 
-infra-down: ## Stop PostgreSQL and Redis
+infra-down: ## Stop the Docker Compose stack
 	docker compose down
 
 # ─── Monitoring Stack ────────────────────────────────────────────────
@@ -49,20 +50,23 @@ port-forward: ## Port-forward Prometheus (9090) and Grafana (3000)
 
 backend: ## Run FastAPI backend locally
 	cd backend && pip install -r requirements.txt && \
-	uvicorn app.main:app --reload --port 8000
+	KUBE_CONTEXT=K8Pilot uvicorn app.main:app --reload --port 8000
 
 frontend: ## Run React frontend locally
 	cd frontend && npm install && npm run dev
 
-dev: infra-up ## Start full local dev stack (DB + Redis + Backend + Frontend)
-	@echo "Starting backend and frontend..."
-	@make -j2 backend frontend
+dev: cluster-up ## Start the full local stack with its Minikube cluster
+	umask 077; kubectl config view --context K8Pilot --minify --flatten --raw > infra/docker/kube-config.local.yaml
+	cluster_ip=$$(minikube ip --profile K8Pilot) && \
+		kubectl --kubeconfig infra/docker/kube-config.local.yaml config set-cluster K8Pilot --server="https://$$cluster_ip:8443"
+	api_token="$${K8PILOT_API_TOKEN:-$$(openssl rand -hex 32)}" && \
+		K8PILOT_API_TOKEN="$$api_token" $(cluster_compose) up -d --build --wait
 
 # ─── Sample Workloads ────────────────────────────────────────────────
 
 deploy-sample: ## Deploy sample apps to test monitoring
-	kubectl create deployment nginx-test --image=nginx:alpine --replicas=3 || true
-	kubectl create deployment stress-test --image=polinux/stress --replicas=1 -- stress --cpu 1 --timeout 300s || true
+	kubectl --context K8Pilot create deployment nginx-test --image=nginx:alpine --replicas=3 || true
+	kubectl --context K8Pilot create deployment stress-test --image=polinux/stress --replicas=1 -- stress --cpu 1 --timeout 300s || true
 	@echo "✓ Sample workloads deployed"
 
 tunnel: ## Start minikube tunnel (required for LoadBalancer services)
@@ -73,6 +77,6 @@ dashboard: ## Open minikube Kubernetes dashboard
 
 # ─── Cleanup ─────────────────────────────────────────────────────────
 
-clean: cluster-down infra-down ## Destroy everything
-	minikube delete --profile K8Pilot --purge || true
+clean: infra-down ## Stop K8Pilot and delete its Minikube cluster
+	$(MAKE) cluster-down
 	@echo "✓ All cleaned up"

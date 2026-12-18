@@ -1,6 +1,10 @@
+import logging
+
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 _k8s_configured = False
 _k8s_available = False
@@ -26,14 +30,13 @@ def _ensure_config():
             except ConfigException:
                 config.load_kube_config(context=_active_context)
 
-        # Disable SSL verification to allow connecting via host.docker.internal
-        # (minikube certs are issued for 127.0.0.1, not host.docker.internal)
         configuration = client.Configuration.get_default_copy()
-        configuration.verify_ssl = False
+        configuration.verify_ssl = True
         client.Configuration.set_default(configuration)
 
         _k8s_available = True
-    except Exception:
+    except (ConfigException, OSError) as exc:
+        logger.info("Kubernetes configuration unavailable: %s", exc)
         _k8s_available = False
 
     return _k8s_available

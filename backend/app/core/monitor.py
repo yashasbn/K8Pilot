@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
+from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.core.kubernetes import get_k8s_client, get_apps_client, is_k8s_available
+from app.core.kubernetes import get_k8s_client, is_k8s_available
 from app.core.audit import record_audit_log
 from app.models.audit import ClusterIncident
 
@@ -22,10 +26,23 @@ monitor_settings = {
     "auto_heal_enabled": False,
     "scan_interval_seconds": 30,
     "is_running": False,
-    "webhook_url": "",
 }
 
 _monitor_task: Optional[asyncio.Task] = None
+
+
+class ClusterScanError(Exception):
+    """The cluster could not be scanned."""
+
+
+class ClusterHealConflict(Exception):
+    """The incident cannot be safely matched to a Kubernetes resource."""
+
+
+def _cluster_identity(v1: client.CoreV1Api) -> str:
+    config = v1.api_client.configuration
+    ca = Path(config.ssl_ca_cert).read_bytes() if config.ssl_ca_cert else b""
+    return hashlib.sha256(config.host.encode() + b"\0" + ca).hexdigest()
 
 
 async def send_webhook_notification(
@@ -35,7 +52,7 @@ async def send_webhook_notification(
     namespace: str = "default",
 ) -> bool:
     """Send an incident or self-healing alert to a configured Slack/Discord/generic webhook."""
-    url = (monitor_settings.get("webhook_url") or "").strip()
+    url = settings.incident_webhook_url.get_secret_value()
     if not url:
         return False
 
@@ -52,11 +69,13 @@ async def send_webhook_notification(
         },
     }
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=8.0, trust_env=False, follow_redirects=False) as client:
             resp = await client.post(url, json=payload)
-            return resp.status_code < 400
-    except Exception as e:
-        logger.warning(f"Webhook delivery failed: {e}")
+            if not resp.is_success:
+                logger.warning("Webhook delivery failed with HTTP %s", resp.status_code)
+            return resp.is_success
+    except httpx.HTTPError as e:
+        logger.warning("Webhook delivery failed: %s", type(e).__name__)
         return False
 
 
@@ -80,20 +99,33 @@ def _extract_workload_owner(pod) -> Dict[str, str]:
 async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
     """Scan cluster pods and events for critical failures and persist incidents."""
     if not is_k8s_available():
-        return []
+        raise ClusterScanError("No Kubernetes cluster configured.")
 
     anomalies: List[Dict[str, Any]] = []
     try:
         v1 = get_k8s_client()
-        pods = v1.list_pod_for_all_namespaces().items
+        cluster_id = _cluster_identity(v1)
+        response = await asyncio.to_thread(
+            v1.list_pod_for_all_namespaces, _request_timeout=(3, 10)
+        )
+        pods = response.items
     except Exception as e:
-        logger.error(f"Failed to list pods for anomaly detection: {e}")
-        return []
+        logger.exception("Failed to list pods for anomaly detection")
+        raise ClusterScanError("Could not scan the Kubernetes cluster.") from e
 
+    pod_identities = {}
     for pod in pods:
         ns = pod.metadata.namespace
         pod_name = pod.metadata.name
         owner = _extract_workload_owner(pod)
+        controller = next((ref for ref in pod.metadata.owner_references or [] if ref.controller), None)
+        pod_identities[ns, pod_name] = {
+            "pod_uid": pod.metadata.uid,
+            "controller": (
+                {"kind": controller.kind, "name": controller.name, "uid": controller.uid}
+                if controller else None
+            ),
+        }
         phase = pod.status.phase or "Unknown"
 
         # Check container statuses
@@ -228,6 +260,7 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
     # Deduplicate and sync to database
     detected_incidents = []
     for item in anomalies:
+        identity = pod_identities[item["namespace"], item["pod_name"]]
         # Check if an open incident exists for this pod and reason
         stmt = (
             select(ClusterIncident)
@@ -242,7 +275,8 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
         for inc in result.scalars().all():
             inc_details = inc.details or {}
             if (
-                inc_details.get("pod_name") == item["pod_name"]
+                inc_details.get("cluster_id") == cluster_id
+                and inc_details.get("pod_uid") == identity["pod_uid"]
                 and inc_details.get("reason") == item["reason"]
             ):
                 existing = inc
@@ -267,6 +301,8 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
                 severity=item["severity"],
                 source="AnomalyDetector",
                 details={
+                    "cluster_id": cluster_id,
+                    **identity,
                     "resource_kind": item["resource_kind"],
                     "resource_name": item["resource_name"],
                     "pod_name": item["pod_name"],
@@ -296,7 +332,7 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
             # Auto-healing execution if configured
             if monitor_settings.get("auto_heal_enabled") and item["recommended_action"] in ("restart", "delete_pod"):
                 try:
-                    await execute_self_healing(db, new_incident.id, initiated_by="auto_heal_agent")
+                    await execute_self_healing(db, new_incident.id, initiated_by="auto_heal_agent", v1=v1)
                 except Exception as ex:
                     logger.error(f"Auto-heal failed for incident {new_incident.id}: {ex}")
 
@@ -308,6 +344,8 @@ async def execute_self_healing(
     db: AsyncSession,
     incident_id: int,
     initiated_by: str = "user",
+    *,
+    v1: client.CoreV1Api | None = None,
 ) -> Dict[str, Any]:
     """Execute automated remediation action for a detected incident."""
     stmt = select(ClusterIncident).where(ClusterIncident.id == incident_id)
@@ -323,6 +361,8 @@ async def execute_self_healing(
             "message": "Incident is already resolved",
             "incident_id": incident_id,
         }
+    if incident.status != "open":
+        raise ClusterHealConflict("Only open incidents can be healed.")
 
     details = dict(incident.details or {})
     action_payload = details.get("action_payload") or {}
@@ -331,90 +371,73 @@ async def execute_self_healing(
     target_name = action_payload.get("name") or details.get("resource_name") or details.get("pod_name")
     namespace = incident.namespace or "default"
 
+    if not details.get("cluster_id") or not details.get("pod_uid"):
+        raise ClusterHealConflict("This incident has no verified resource identity. Scan the cluster again.")
+    if v1 is None:
+        if not is_k8s_available():
+            raise ClusterHealConflict("No Kubernetes cluster configured.")
+        v1 = get_k8s_client()
+    if details["cluster_id"] != _cluster_identity(v1):
+        raise ClusterHealConflict("Switch to the Kubernetes cluster that reported this incident.")
+
     heal_message = ""
     success = False
 
     try:
         now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        if action == "restart":
-            apps = get_apps_client()
-            v1 = get_k8s_client()
-
-            if target_kind == "Deployment":
-                apps.patch_namespaced_deployment(
-                    name=target_name,
-                    namespace=namespace,
-                    body={
-                        "spec": {
-                            "template": {
-                                "metadata": {
-                                    "annotations": {
-                                        "kubectl.kubernetes.io/restartedAt": now_ts
-                                    }
-                                }
-                            }
-                        }
-                    },
+        if action == "restart" and target_kind in ("Deployment", "Statefulset", "Daemonset"):
+            apps = client.AppsV1Api(v1.api_client)
+            kind, patch_workload = {
+                "Deployment": ("Deployment", apps.patch_namespaced_deployment),
+                "Statefulset": ("StatefulSet", apps.patch_namespaced_stateful_set),
+                "Daemonset": ("DaemonSet", apps.patch_namespaced_daemon_set),
+            }[target_kind]
+            controller = details.get("controller") or {}
+            if kind == "Deployment" and controller.get("kind") == "ReplicaSet":
+                replica_set = await asyncio.to_thread(
+                    apps.read_namespaced_replica_set, name=controller["name"],
+                    namespace=namespace, _request_timeout=(3, 10),
                 )
-                heal_message = f"Triggered rolling restart for Deployment '{target_name}' in namespace '{namespace}'"
-                success = True
-
-            elif target_kind == "Statefulset":
-                apps.patch_namespaced_stateful_set(
-                    name=target_name,
-                    namespace=namespace,
-                    body={
-                        "spec": {
-                            "template": {
-                                "metadata": {
-                                    "annotations": {
-                                        "kubectl.kubernetes.io/restartedAt": now_ts
-                                    }
-                                }
-                            }
-                        }
-                    },
+                if replica_set.metadata.uid != controller.get("uid"):
+                    raise ClusterHealConflict("The incident's ReplicaSet no longer matches.")
+                controller = next(
+                    (
+                        {"kind": ref.kind, "name": ref.name, "uid": ref.uid}
+                        for ref in replica_set.metadata.owner_references or [] if ref.controller
+                    ),
+                    {},
                 )
-                heal_message = f"Triggered rolling restart for StatefulSet '{target_name}' in namespace '{namespace}'"
-                success = True
+            if controller.get("kind") != kind or controller.get("name") != target_name or not controller.get("uid"):
+                raise ClusterHealConflict("The incident's workload owner could not be verified.")
+            await asyncio.to_thread(
+                patch_workload,
+                name=target_name,
+                namespace=namespace,
+                _request_timeout=(3, 10),
+                body={
+                    "metadata": {"uid": controller["uid"]},
+                    "spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": now_ts}}}},
+                },
+            )
+            heal_message = f"Triggered rolling restart for {kind} '{target_name}' in namespace '{namespace}'"
+            success = True
 
-            elif target_kind == "Daemonset":
-                apps.patch_namespaced_daemon_set(
-                    name=target_name,
-                    namespace=namespace,
-                    body={
-                        "spec": {
-                            "template": {
-                                "metadata": {
-                                    "annotations": {
-                                        "kubectl.kubernetes.io/restartedAt": now_ts
-                                    }
-                                }
-                            }
-                        }
-                    },
-                )
-                heal_message = f"Triggered rolling restart for DaemonSet '{target_name}' in namespace '{namespace}'"
-                success = True
-
-            else:
-                # Direct Pod restart: delete pod so replicaset or cluster recreates it
-                pod_to_del = details.get("pod_name") or target_name
-                v1.delete_namespaced_pod(name=pod_to_del, namespace=namespace)
-                heal_message = f"Deleted crashed Pod '{pod_to_del}' in namespace '{namespace}' to trigger recreation"
-                success = True
-
-        elif action == "delete_pod":
-            v1 = get_k8s_client()
-            pod_to_del = details.get("pod_name") or target_name
-            v1.delete_namespaced_pod(name=pod_to_del, namespace=namespace)
+        elif action in ("restart", "delete_pod"):
+            pod_to_del = details["pod_name"]
+            await asyncio.to_thread(
+                v1.delete_namespaced_pod, name=pod_to_del, namespace=namespace,
+                _request_timeout=(3, 10),
+                body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=details["pod_uid"])),
+            )
             heal_message = f"Deleted failed Pod '{pod_to_del}' in namespace '{namespace}'"
             success = True
 
         else:
             raise ValueError(f"Unsupported healing action: {action}")
 
+    except ClusterHealConflict:
+        raise
     except ApiException as e:
         heal_message = f"Kubernetes API error during self-healing: {e.reason}"
         success = False
@@ -469,6 +492,8 @@ async def background_monitor_worker():
         try:
             interval = monitor_settings.get("scan_interval_seconds", 30)
             await asyncio.sleep(interval)
+            if not is_k8s_available():
+                continue
             async with AsyncSessionLocal() as session:
                 await scan_cluster_for_anomalies(session)
         except asyncio.CancelledError:

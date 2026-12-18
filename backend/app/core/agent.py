@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -199,7 +200,7 @@ async def investigate_target(
             "tool": "get_pod_status",
             "args": {"name": pod_name, "namespace": namespace},
         }
-        status_data = tool_get_pod_status(pod_name, namespace)
+        status_data = await asyncio.to_thread(tool_get_pod_status, pod_name, namespace)
         if "error" not in status_data:
             phase = status_data.get("phase", "Unknown")
             containers = status_data.get("containers", [])
@@ -222,7 +223,7 @@ async def investigate_target(
             "tool": "get_pod_events",
             "args": {"name": pod_name, "namespace": namespace},
         }
-        events = tool_get_pod_events(pod_name, namespace)
+        events = await asyncio.to_thread(tool_get_pod_events, pod_name, namespace)
         warn_events = [e for e in events if e.get("type") == "Warning"]
         yield {
             "type": "tool_result",
@@ -239,7 +240,7 @@ async def investigate_target(
             "tool": "get_pod_logs",
             "args": {"name": pod_name, "namespace": namespace, "tail_lines": 30},
         }
-        logs = tool_get_pod_logs(pod_name, namespace, tail_lines=30)
+        logs = await asyncio.to_thread(tool_get_pod_logs, pod_name, namespace, tail_lines=30)
         has_logs = logs and not logs.startswith("(")
         yield {
             "type": "tool_result",
@@ -256,7 +257,7 @@ async def investigate_target(
             "tool": "get_deployment_status",
             "args": {"name": dep_name, "namespace": namespace},
         }
-        dep_data = tool_get_deployment_status(dep_name, namespace)
+        dep_data = await asyncio.to_thread(tool_get_deployment_status, dep_name, namespace)
         if "error" not in dep_data:
             desired = dep_data.get("desired_replicas", 0)
             ready = dep_data.get("ready_replicas", 0)

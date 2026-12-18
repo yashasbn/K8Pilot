@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: k8pilot
       POSTGRES_DB: k8pilot
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${K8PILOT_DB_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -18,7 +18,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -28,18 +28,20 @@ services:
   ollama:
     image: ollama/ollama:latest
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
+    environment:
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3}
     volumes:
       - ollama_data:/root/.ollama
-    entrypoint: 
+    entrypoint:
       - "/bin/sh"
       - "-c"
       - |
         /bin/ollama serve &
         until /bin/ollama list >/dev/null 2>&1; do sleep 1; done
-        if ! /bin/ollama list | grep -q "llama3"; then
-          echo "Pulling llama3 model..."
-          /bin/ollama pull llama3
+        if ! /bin/ollama show "$${OLLAMA_MODEL}" >/dev/null 2>&1; then
+          echo "Pulling $${OLLAMA_MODEL} model..."
+          /bin/ollama pull "$${OLLAMA_MODEL}" || exit 1
         fi
         wait
     healthcheck:
@@ -51,7 +53,7 @@ services:
   prometheus:
     image: prom/prometheus:latest
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./infra/docker/prometheus.yml:/etc/prometheus/prometheus.yml
       - prometheus_data:/prometheus
@@ -67,16 +69,17 @@ services:
   backend:
     build: ./backend
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       DATABASE_URL: postgresql+asyncpg://k8pilot:k8pilot@postgres:5432/k8pilot
       REDIS_URL: redis://redis:6379/0
       OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3}
       PROMETHEUS_URL: http://prometheus:9090
-      KUBECONFIG: /root/.kube/config
+      K8PILOT_API_TOKEN: ${K8PILOT_API_TOKEN:-}
+      INCIDENT_WEBHOOK_URL: ${INCIDENT_WEBHOOK_URL:-}
     volumes:
       - ./backend:/app
-      - ./infra/docker/kube-config.yaml:/root/.kube/config:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -88,7 +91,10 @@ services:
   frontend:
     build: ./frontend
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
+    environment:
+      K8PILOT_BACKEND_URL: http://backend:8000
+      K8PILOT_API_TOKEN: ${K8PILOT_API_TOKEN:-}
     volumes:
       - ./frontend:/app
       - /app/node_modules
