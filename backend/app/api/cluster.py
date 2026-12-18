@@ -1,13 +1,13 @@
-from fastapi import APIRouter, HTTPException, Query
 import yaml
+from fastapi import APIRouter, HTTPException, Query
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from kubernetes.config.config_exception import ConfigException
 
 from app.core.kubernetes import (
-    get_k8s_client,
     get_apps_client,
     get_custom_objects_client,
+    get_k8s_client,
     get_networking_client,
     is_k8s_available,
     list_kube_contexts,
@@ -44,7 +44,7 @@ def _parse_memory(val: str | int | float) -> int:
     }
     for u, mult in units.items():
         if s.endswith(u):
-            return int(float(s[:-len(u)]) * mult)
+            return int(float(s[: -len(u)]) * mult)
     try:
         return int(float(s))
     except ValueError:
@@ -68,7 +68,9 @@ def cluster_status():
     available = is_k8s_available()
     return {
         "connected": available,
-        "message": "Cluster connected" if available else "No Kubernetes cluster configured. Connect a cluster to see pods, nodes, and deployments.",
+        "message": "Cluster connected"
+        if available
+        else "No Kubernetes cluster configured. Connect a cluster to see pods, nodes, and deployments.",
     }
 
 
@@ -100,15 +102,17 @@ def list_nodes():
             addresses = {a.type: a.address for a in node.status.addresses}
             capacity = node.status.capacity or {}
             allocatable = node.status.allocatable or {}
-            result.append({
-                "name": node.metadata.name,
-                "status": node.status.conditions[-1].type if node.status.conditions else "Unknown",
-                "addresses": addresses,
-                "cpu": capacity.get("cpu"),
-                "memory": capacity.get("memory"),
-                "allocatable_cpu": allocatable.get("cpu"),
-                "allocatable_memory": allocatable.get("memory"),
-            })
+            result.append(
+                {
+                    "name": node.metadata.name,
+                    "status": node.status.conditions[-1].type if node.status.conditions else "Unknown",
+                    "addresses": addresses,
+                    "cpu": capacity.get("cpu"),
+                    "memory": capacity.get("memory"),
+                    "allocatable_cpu": allocatable.get("cpu"),
+                    "allocatable_memory": allocatable.get("memory"),
+                }
+            )
         return {"nodes": result, "cluster_connected": True}
     except ConfigException:
         return {"nodes": [], "cluster_connected": False}
@@ -160,17 +164,19 @@ def cluster_metrics():
             cpu_pct = round((used_cpu_m / cap["cpu_m"]) * 100, 1) if cap["cpu_m"] > 0 else 0.0
             mem_pct = round((used_mem_bytes / cap["mem_bytes"]) * 100, 1) if cap["mem_bytes"] > 0 else 0.0
 
-            nodes_result.append({
-                "name": name,
-                "cpu_usage_m": round(used_cpu_m, 1),
-                "cpu_capacity_m": round(cap["cpu_m"], 1),
-                "cpu_percent": cpu_pct,
-                "cpu_display": f"{round(used_cpu_m)}m / {round(cap['cpu_m'])}m",
-                "memory_usage_bytes": used_mem_bytes,
-                "memory_capacity_bytes": cap["mem_bytes"],
-                "memory_percent": mem_pct,
-                "memory_display": f"{_format_bytes(used_mem_bytes)} / {_format_bytes(cap['mem_bytes'])}",
-            })
+            nodes_result.append(
+                {
+                    "name": name,
+                    "cpu_usage_m": round(used_cpu_m, 1),
+                    "cpu_capacity_m": round(cap["cpu_m"], 1),
+                    "cpu_percent": cpu_pct,
+                    "cpu_display": f"{round(used_cpu_m)}m / {round(cap['cpu_m'])}m",
+                    "memory_usage_bytes": used_mem_bytes,
+                    "memory_capacity_bytes": cap["mem_bytes"],
+                    "memory_percent": mem_pct,
+                    "memory_display": f"{_format_bytes(used_mem_bytes)} / {_format_bytes(cap['mem_bytes'])}",
+                }
+            )
 
         # 3. Fetch live pod metrics
         pod_metrics_raw = custom_api.list_cluster_custom_object(
@@ -255,23 +261,25 @@ def list_events(
             ts_str = ts.isoformat() if hasattr(ts, "isoformat") else str(ts or "")
 
             inv_obj = e.involved_object
-            events_list.append({
-                "reason": e.reason or "Unknown",
-                "message": e.message or "",
-                "type": ev_type,
-                "count": e.count or 1,
-                "namespace": inv_obj.namespace or (e.metadata.namespace if e.metadata else "default"),
-                "involved_object": {
-                    "kind": inv_obj.kind or "",
-                    "name": inv_obj.name or "",
-                    "namespace": inv_obj.namespace or "",
-                },
-                "source": e.source.component if e.source else "cluster",
-                "timestamp": ts_str,
-            })
+            events_list.append(
+                {
+                    "reason": e.reason or "Unknown",
+                    "message": e.message or "",
+                    "type": ev_type,
+                    "count": e.count or 1,
+                    "namespace": inv_obj.namespace or (e.metadata.namespace if e.metadata else "default"),
+                    "involved_object": {
+                        "kind": inv_obj.kind or "",
+                        "name": inv_obj.name or "",
+                        "namespace": inv_obj.namespace or "",
+                    },
+                    "source": e.source.component if e.source else "cluster",
+                    "timestamp": ts_str,
+                }
+            )
 
         # Sort newest first
-        events_list.sort(key=lambda x: x["timestamp"], reverse=True)
+        events_list.sort(key=lambda x: str(x["timestamp"]), reverse=True)
         return {
             "events": events_list[:limit],
             "total": len(events_list),
@@ -318,7 +326,7 @@ def list_pods(namespace: str = "default"):
             restarts = 0
             container_details = []
 
-            for cs in (pod.status.container_statuses or []):
+            for cs in pod.status.container_statuses or []:
                 restarts += cs.restart_count
                 state_name = "running"
                 state_reason = ""
@@ -333,29 +341,33 @@ def list_pods(namespace: str = "default"):
                 elif cs.state.running:
                     state_name = "running"
 
-                container_details.append({
-                    "name": cs.name,
-                    "ready": cs.ready,
-                    "restarts": cs.restart_count,
-                    "state": state_name,
-                    "reason": state_reason,
-                    "image": cs.image,
-                })
+                container_details.append(
+                    {
+                        "name": cs.name,
+                        "ready": cs.ready,
+                        "restarts": cs.restart_count,
+                        "state": state_name,
+                        "reason": state_reason,
+                        "image": cs.image,
+                    }
+                )
 
             start_time_str = pod.status.start_time.isoformat() if pod.status.start_time else ""
 
-            result.append({
-                "name": pod.metadata.name,
-                "namespace": pod.metadata.namespace,
-                "phase": pod.status.phase,
-                "status_reason": status_reason,
-                "node_name": pod.spec.node_name or "",
-                "pod_ip": pod.status.pod_ip or "",
-                "start_time": start_time_str,
-                "containers": [c.name for c in pod.spec.containers],
-                "container_details": container_details,
-                "restarts": restarts,
-            })
+            result.append(
+                {
+                    "name": pod.metadata.name,
+                    "namespace": pod.metadata.namespace,
+                    "phase": pod.status.phase,
+                    "status_reason": status_reason,
+                    "node_name": pod.spec.node_name or "",
+                    "pod_ip": pod.status.pod_ip or "",
+                    "start_time": start_time_str,
+                    "containers": [c.name for c in pod.spec.containers],
+                    "container_details": container_details,
+                    "restarts": restarts,
+                }
+            )
         return {"pods": result, "cluster_connected": True}
     except ConfigException:
         return {"pods": [], "cluster_connected": False}
@@ -379,17 +391,19 @@ def list_deployments(namespace: str = "default"):
         for d in deps.items:
             images = [c.image for c in (d.spec.template.spec.containers or [])]
             match_labels = d.spec.selector.match_labels if d.spec.selector else {}
-            result.append({
-                "name": d.metadata.name,
-                "namespace": d.metadata.namespace,
-                "replicas": d.spec.replicas or 0,
-                "available": d.status.available_replicas or 0,
-                "ready": d.status.ready_replicas or 0,
-                "updated": d.status.updated_replicas or 0,
-                "images": images,
-                "selector": match_labels,
-                "created_at": d.metadata.creation_timestamp.isoformat() if d.metadata.creation_timestamp else "",
-            })
+            result.append(
+                {
+                    "name": d.metadata.name,
+                    "namespace": d.metadata.namespace,
+                    "replicas": d.spec.replicas or 0,
+                    "available": d.status.available_replicas or 0,
+                    "ready": d.status.ready_replicas or 0,
+                    "updated": d.status.updated_replicas or 0,
+                    "images": images,
+                    "selector": match_labels,
+                    "created_at": d.metadata.creation_timestamp.isoformat() if d.metadata.creation_timestamp else "",
+                }
+            )
         return {"deployments": result, "cluster_connected": True}
     except ConfigException:
         return {"deployments": [], "cluster_connected": False}
@@ -412,59 +426,77 @@ def list_workloads(namespace: str = "default"):
         is_all = namespace == "_all"
 
         # 1. Deployments
-        dep_items = apps.list_deployment_for_all_namespaces().items if is_all else apps.list_namespaced_deployment(namespace=namespace).items
+        dep_items = (
+            apps.list_deployment_for_all_namespaces().items
+            if is_all
+            else apps.list_namespaced_deployment(namespace=namespace).items
+        )
         deployments = []
         for d in dep_items:
             images = [c.image for c in (d.spec.template.spec.containers or [])]
             match_labels = d.spec.selector.match_labels if d.spec.selector else {}
-            deployments.append({
-                "name": d.metadata.name,
-                "namespace": d.metadata.namespace,
-                "replicas": d.spec.replicas or 0,
-                "ready": d.status.ready_replicas or 0,
-                "available": d.status.available_replicas or 0,
-                "updated": d.status.updated_replicas or 0,
-                "images": images,
-                "selector": match_labels,
-                "created_at": d.metadata.creation_timestamp.isoformat() if d.metadata.creation_timestamp else "",
-            })
+            deployments.append(
+                {
+                    "name": d.metadata.name,
+                    "namespace": d.metadata.namespace,
+                    "replicas": d.spec.replicas or 0,
+                    "ready": d.status.ready_replicas or 0,
+                    "available": d.status.available_replicas or 0,
+                    "updated": d.status.updated_replicas or 0,
+                    "images": images,
+                    "selector": match_labels,
+                    "created_at": d.metadata.creation_timestamp.isoformat() if d.metadata.creation_timestamp else "",
+                }
+            )
 
         # 2. StatefulSets
-        sts_items = apps.list_stateful_set_for_all_namespaces().items if is_all else apps.list_namespaced_stateful_set(namespace=namespace).items
+        sts_items = (
+            apps.list_stateful_set_for_all_namespaces().items
+            if is_all
+            else apps.list_namespaced_stateful_set(namespace=namespace).items
+        )
         statefulsets = []
         for s in sts_items:
             images = [c.image for c in (s.spec.template.spec.containers or [])]
             match_labels = s.spec.selector.match_labels if s.spec.selector else {}
-            statefulsets.append({
-                "name": s.metadata.name,
-                "namespace": s.metadata.namespace,
-                "replicas": s.spec.replicas or 0,
-                "ready": s.status.ready_replicas or 0,
-                "current": s.status.current_replicas or 0,
-                "updated": s.status.updated_replicas or 0,
-                "images": images,
-                "selector": match_labels,
-                "created_at": s.metadata.creation_timestamp.isoformat() if s.metadata.creation_timestamp else "",
-            })
+            statefulsets.append(
+                {
+                    "name": s.metadata.name,
+                    "namespace": s.metadata.namespace,
+                    "replicas": s.spec.replicas or 0,
+                    "ready": s.status.ready_replicas or 0,
+                    "current": s.status.current_replicas or 0,
+                    "updated": s.status.updated_replicas or 0,
+                    "images": images,
+                    "selector": match_labels,
+                    "created_at": s.metadata.creation_timestamp.isoformat() if s.metadata.creation_timestamp else "",
+                }
+            )
 
         # 3. DaemonSets
-        ds_items = apps.list_daemon_set_for_all_namespaces().items if is_all else apps.list_namespaced_daemon_set(namespace=namespace).items
+        ds_items = (
+            apps.list_daemon_set_for_all_namespaces().items
+            if is_all
+            else apps.list_namespaced_daemon_set(namespace=namespace).items
+        )
         daemonsets = []
         for ds in ds_items:
             images = [c.image for c in (ds.spec.template.spec.containers or [])]
             match_labels = ds.spec.selector.match_labels if ds.spec.selector else {}
-            daemonsets.append({
-                "name": ds.metadata.name,
-                "namespace": ds.metadata.namespace,
-                "desired": ds.status.desired_number_scheduled or 0,
-                "current": ds.status.current_number_scheduled or 0,
-                "ready": ds.status.number_ready or 0,
-                "available": ds.status.number_available or 0,
-                "misscheduled": ds.status.number_misscheduled or 0,
-                "images": images,
-                "selector": match_labels,
-                "created_at": ds.metadata.creation_timestamp.isoformat() if ds.metadata.creation_timestamp else "",
-            })
+            daemonsets.append(
+                {
+                    "name": ds.metadata.name,
+                    "namespace": ds.metadata.namespace,
+                    "desired": ds.status.desired_number_scheduled or 0,
+                    "current": ds.status.current_number_scheduled or 0,
+                    "ready": ds.status.number_ready or 0,
+                    "available": ds.status.number_available or 0,
+                    "misscheduled": ds.status.number_misscheduled or 0,
+                    "images": images,
+                    "selector": match_labels,
+                    "created_at": ds.metadata.creation_timestamp.isoformat() if ds.metadata.creation_timestamp else "",
+                }
+            )
 
         return {
             "deployments": deployments,
@@ -486,18 +518,24 @@ def list_services(namespace: str = "default"):
     try:
         v1 = get_k8s_client()
         is_all = namespace == "_all"
-        svc_items = v1.list_service_for_all_namespaces().items if is_all else v1.list_namespaced_service(namespace=namespace).items
+        svc_items = (
+            v1.list_service_for_all_namespaces().items
+            if is_all
+            else v1.list_namespaced_service(namespace=namespace).items
+        )
         services = []
         for s in svc_items:
             ports = []
-            for p in (s.spec.ports or []):
-                ports.append({
-                    "name": p.name or "",
-                    "port": p.port,
-                    "target_port": str(p.target_port),
-                    "protocol": p.protocol,
-                    "node_port": p.node_port or None,
-                })
+            for p in s.spec.ports or []:
+                ports.append(
+                    {
+                        "name": p.name or "",
+                        "port": p.port,
+                        "target_port": str(p.target_port),
+                        "protocol": p.protocol,
+                        "node_port": p.node_port or None,
+                    }
+                )
 
             external_ips = list(s.spec.external_i_ps or [])
             if s.status.load_balancer and s.status.load_balancer.ingress:
@@ -507,16 +545,18 @@ def list_services(namespace: str = "default"):
                     if ing.hostname:
                         external_ips.append(ing.hostname)
 
-            services.append({
-                "name": s.metadata.name,
-                "namespace": s.metadata.namespace,
-                "type": s.spec.type,
-                "cluster_ip": s.spec.cluster_ip or "",
-                "external_ips": external_ips,
-                "ports": ports,
-                "selector": s.spec.selector or {},
-                "created_at": s.metadata.creation_timestamp.isoformat() if s.metadata.creation_timestamp else "",
-            })
+            services.append(
+                {
+                    "name": s.metadata.name,
+                    "namespace": s.metadata.namespace,
+                    "type": s.spec.type,
+                    "cluster_ip": s.spec.cluster_ip or "",
+                    "external_ips": external_ips,
+                    "ports": ports,
+                    "selector": s.spec.selector or {},
+                    "created_at": s.metadata.creation_timestamp.isoformat() if s.metadata.creation_timestamp else "",
+                }
+            )
         return {"services": services, "cluster_connected": True}
     except ConfigException:
         return {"services": [], "cluster_connected": False}
@@ -532,11 +572,15 @@ def list_ingresses(namespace: str = "default"):
     try:
         net = get_networking_client()
         is_all = namespace == "_all"
-        ing_items = net.list_ingress_for_all_namespaces().items if is_all else net.list_namespaced_ingress(namespace=namespace).items
+        ing_items = (
+            net.list_ingress_for_all_namespaces().items
+            if is_all
+            else net.list_namespaced_ingress(namespace=namespace).items
+        )
         ingresses = []
         for ing in ing_items:
             rules = []
-            for r in (ing.spec.rules or []):
+            for r in ing.spec.rules or []:
                 paths = []
                 if r.http and r.http.paths:
                     for p in r.http.paths:
@@ -546,16 +590,20 @@ def list_ingresses(namespace: str = "default"):
                             if p.backend and p.backend.service and p.backend.service.port
                             else ""
                         )
-                        paths.append({
-                            "path": p.path or "/",
-                            "path_type": p.path_type or "Prefix",
-                            "backend_service": svc_name,
-                            "backend_port": str(svc_port),
-                        })
-                rules.append({
-                    "host": r.host or "*",
-                    "paths": paths,
-                })
+                        paths.append(
+                            {
+                                "path": p.path or "/",
+                                "path_type": p.path_type or "Prefix",
+                                "backend_service": svc_name,
+                                "backend_port": str(svc_port),
+                            }
+                        )
+                rules.append(
+                    {
+                        "host": r.host or "*",
+                        "paths": paths,
+                    }
+                )
 
             lb_ips = []
             if ing.status.load_balancer and ing.status.load_balancer.ingress:
@@ -565,14 +613,18 @@ def list_ingresses(namespace: str = "default"):
                     if lb.hostname:
                         lb_ips.append(lb.hostname)
 
-            ingresses.append({
-                "name": ing.metadata.name,
-                "namespace": ing.metadata.namespace,
-                "class_name": ing.spec.ingress_class_name or "",
-                "rules": rules,
-                "load_balancer": lb_ips,
-                "created_at": ing.metadata.creation_timestamp.isoformat() if ing.metadata.creation_timestamp else "",
-            })
+            ingresses.append(
+                {
+                    "name": ing.metadata.name,
+                    "namespace": ing.metadata.namespace,
+                    "class_name": ing.spec.ingress_class_name or "",
+                    "rules": rules,
+                    "load_balancer": lb_ips,
+                    "created_at": ing.metadata.creation_timestamp.isoformat()
+                    if ing.metadata.creation_timestamp
+                    else "",
+                }
+            )
         return {"ingresses": ingresses, "cluster_connected": True}
     except ConfigException:
         return {"ingresses": [], "cluster_connected": False}

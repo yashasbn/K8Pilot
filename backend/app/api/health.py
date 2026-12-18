@@ -1,6 +1,6 @@
-from fastapi import APIRouter
-import redis.asyncio as redis
 import httpx
+import redis.asyncio as redis
+from fastapi import APIRouter
 
 from app.core.config import settings
 

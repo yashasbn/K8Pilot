@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from typing import AsyncGenerator
+import asyncio
+from collections.abc import AsyncGenerator
+from pathlib import Path
+
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -38,10 +41,21 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             await session.close()
 
 
-async def init_db() -> None:
-    """Create tables if they don't exist yet."""
-    # Import models here so Base knows about them
-    import app.models  # noqa: F401
+ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+
+def run_migrations() -> None:
+    """Upgrade the database schema to the latest Alembic revision."""
+    from alembic import command
+    from alembic.config import Config
+
+    alembic_cfg = Config(str(ALEMBIC_INI))
+    alembic_cfg.set_main_option("script_location", str(ALEMBIC_INI.parent / "migrations"))
+    alembic_cfg.attributes["configure_logger"] = False
+    command.upgrade(alembic_cfg, "head")
+
+
+async def init_db() -> None:
+    """Apply pending migrations; Alembic is the source of truth for the schema."""
+    # env.py drives its own event loop, so migrations run in a worker thread.
+    await asyncio.to_thread(run_migrations)

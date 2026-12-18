@@ -1,22 +1,22 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 import hashlib
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import httpx
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.audit import record_audit_log
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.kubernetes import get_k8s_client, is_k8s_available
-from app.core.audit import record_audit_log
 from app.models.audit import ClusterIncident
 
 logger = logging.getLogger("k8pilot.monitor")
@@ -28,7 +28,7 @@ monitor_settings = {
     "is_running": False,
 }
 
-_monitor_task: Optional[asyncio.Task] = None
+_monitor_task: asyncio.Task | None = None
 
 
 class ClusterScanError(Exception):
@@ -59,8 +59,8 @@ async def send_webhook_notification(
     emoji = "🚨" if severity == "critical" else "✅" if severity == "resolved" else "⚠️"
     formatted = f"{emoji} **[K8Pilot | {severity.upper()}]** `{namespace}` — **{title}**\n{message}"
     payload = {
-        "text": formatted,       # Slack / Mattermost
-        "content": formatted,    # Discord
+        "text": formatted,  # Slack / Mattermost
+        "content": formatted,  # Discord
         "event": {
             "title": title,
             "message": message,
@@ -79,7 +79,7 @@ async def send_webhook_notification(
         return False
 
 
-def _extract_workload_owner(pod) -> Dict[str, str]:
+def _extract_workload_owner(pod) -> dict[str, str]:
     """Find the top-level workload owner for a pod (Deployment, StatefulSet, DaemonSet, Job, or Pod)."""
     owner_refs = pod.metadata.owner_references or []
     for ref in owner_refs:
@@ -96,18 +96,16 @@ def _extract_workload_owner(pod) -> Dict[str, str]:
     return {"kind": "Pod", "name": pod.metadata.name}
 
 
-async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
+async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
     """Scan cluster pods and events for critical failures and persist incidents."""
     if not is_k8s_available():
         raise ClusterScanError("No Kubernetes cluster configured.")
 
-    anomalies: List[Dict[str, Any]] = []
+    anomalies: list[dict[str, Any]] = []
     try:
         v1 = get_k8s_client()
         cluster_id = _cluster_identity(v1)
-        response = await asyncio.to_thread(
-            v1.list_pod_for_all_namespaces, _request_timeout=(3, 10)
-        )
+        response = await asyncio.to_thread(v1.list_pod_for_all_namespaces, _request_timeout=(3, 10))
         pods = response.items
     except Exception as e:
         logger.exception("Failed to list pods for anomaly detection")
@@ -122,8 +120,7 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
         pod_identities[ns, pod_name] = {
             "pod_uid": pod.metadata.uid,
             "controller": (
-                {"kind": controller.kind, "name": controller.name, "uid": controller.uid}
-                if controller else None
+                {"kind": controller.kind, "name": controller.name, "uid": controller.uid} if controller else None
             ),
         }
         phase = pod.status.phase or "Unknown"
@@ -140,122 +137,134 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
                 reason = state.waiting.reason or ""
                 message = state.waiting.message or ""
                 if reason in ("CrashLoopBackOff", "Error"):
-                    anomalies.append({
-                        "title": f"CrashLoopBackOff: {pod_name}",
-                        "namespace": ns,
-                        "severity": "critical",
-                        "resource_kind": owner["kind"],
-                        "resource_name": owner["name"],
-                        "pod_name": pod_name,
-                        "container_name": c_name,
-                        "reason": reason,
-                        "message": message or f"Container '{c_name}' is in {reason} with {restarts} restarts",
-                        "restarts": restarts,
-                        "recommended_action": "restart",
-                        "action_payload": {
-                            "kind": owner["kind"],
-                            "name": owner["name"],
-                            "pod_name": pod_name,
+                    anomalies.append(
+                        {
+                            "title": f"CrashLoopBackOff: {pod_name}",
                             "namespace": ns,
-                            "action": "restart",
-                        },
-                    })
+                            "severity": "critical",
+                            "resource_kind": owner["kind"],
+                            "resource_name": owner["name"],
+                            "pod_name": pod_name,
+                            "container_name": c_name,
+                            "reason": reason,
+                            "message": message or f"Container '{c_name}' is in {reason} with {restarts} restarts",
+                            "restarts": restarts,
+                            "recommended_action": "restart",
+                            "action_payload": {
+                                "kind": owner["kind"],
+                                "name": owner["name"],
+                                "pod_name": pod_name,
+                                "namespace": ns,
+                                "action": "restart",
+                            },
+                        }
+                    )
                 elif reason in ("ImagePullBackOff", "ErrImagePull"):
-                    anomalies.append({
-                        "title": f"Image Pull Failure: {pod_name}",
-                        "namespace": ns,
-                        "severity": "warning",
-                        "resource_kind": owner["kind"],
-                        "resource_name": owner["name"],
-                        "pod_name": pod_name,
-                        "container_name": c_name,
-                        "reason": reason,
-                        "message": message or f"Container '{c_name}' failed to pull image",
-                        "restarts": restarts,
-                        "recommended_action": "review_image",
-                        "action_payload": {
-                            "kind": owner["kind"],
-                            "name": owner["name"],
-                            "pod_name": pod_name,
+                    anomalies.append(
+                        {
+                            "title": f"Image Pull Failure: {pod_name}",
                             "namespace": ns,
-                            "action": "restart",
-                        },
-                    })
+                            "severity": "warning",
+                            "resource_kind": owner["kind"],
+                            "resource_name": owner["name"],
+                            "pod_name": pod_name,
+                            "container_name": c_name,
+                            "reason": reason,
+                            "message": message or f"Container '{c_name}' failed to pull image",
+                            "restarts": restarts,
+                            "recommended_action": "review_image",
+                            "action_payload": {
+                                "kind": owner["kind"],
+                                "name": owner["name"],
+                                "pod_name": pod_name,
+                                "namespace": ns,
+                                "action": "restart",
+                            },
+                        }
+                    )
 
             # 2. Terminated with OOMKilled
             if state and state.terminated:
                 term_reason = state.terminated.reason or ""
                 exit_code = state.terminated.exit_code
                 if term_reason == "OOMKilled" or exit_code == 137:
-                    anomalies.append({
-                        "title": f"OOMKilled: {pod_name}",
-                        "namespace": ns,
-                        "severity": "critical",
-                        "resource_kind": owner["kind"],
-                        "resource_name": owner["name"],
-                        "pod_name": pod_name,
-                        "container_name": c_name,
-                        "reason": "OOMKilled",
-                        "message": f"Container '{c_name}' exceeded memory limits (exit code {exit_code})",
-                        "restarts": restarts,
-                        "recommended_action": "restart",
-                        "action_payload": {
-                            "kind": owner["kind"],
-                            "name": owner["name"],
-                            "pod_name": pod_name,
+                    anomalies.append(
+                        {
+                            "title": f"OOMKilled: {pod_name}",
                             "namespace": ns,
-                            "action": "restart",
-                        },
-                    })
+                            "severity": "critical",
+                            "resource_kind": owner["kind"],
+                            "resource_name": owner["name"],
+                            "pod_name": pod_name,
+                            "container_name": c_name,
+                            "reason": "OOMKilled",
+                            "message": f"Container '{c_name}' exceeded memory limits (exit code {exit_code})",
+                            "restarts": restarts,
+                            "recommended_action": "restart",
+                            "action_payload": {
+                                "kind": owner["kind"],
+                                "name": owner["name"],
+                                "pod_name": pod_name,
+                                "namespace": ns,
+                                "action": "restart",
+                            },
+                        }
+                    )
 
             # 3. Frequent Restarts (> 3 restarts and not running cleanly)
-            if restarts >= 3 and not (state and state.waiting and state.waiting.reason in ("CrashLoopBackOff", "Error")):
+            if restarts >= 3 and not (
+                state and state.waiting and state.waiting.reason in ("CrashLoopBackOff", "Error")
+            ):
                 if state and not (state.running and cs.ready):
-                    anomalies.append({
-                        "title": f"High Restarts ({restarts}): {pod_name}",
-                        "namespace": ns,
-                        "severity": "warning",
-                        "resource_kind": owner["kind"],
-                        "resource_name": owner["name"],
-                        "pod_name": pod_name,
-                        "container_name": c_name,
-                        "reason": "HighRestarts",
-                        "message": f"Container '{c_name}' has restarted {restarts} times",
-                        "restarts": restarts,
-                        "recommended_action": "restart",
-                        "action_payload": {
-                            "kind": owner["kind"],
-                            "name": owner["name"],
-                            "pod_name": pod_name,
+                    anomalies.append(
+                        {
+                            "title": f"High Restarts ({restarts}): {pod_name}",
                             "namespace": ns,
-                            "action": "restart",
-                        },
-                    })
+                            "severity": "warning",
+                            "resource_kind": owner["kind"],
+                            "resource_name": owner["name"],
+                            "pod_name": pod_name,
+                            "container_name": c_name,
+                            "reason": "HighRestarts",
+                            "message": f"Container '{c_name}' has restarted {restarts} times",
+                            "restarts": restarts,
+                            "recommended_action": "restart",
+                            "action_payload": {
+                                "kind": owner["kind"],
+                                "name": owner["name"],
+                                "pod_name": pod_name,
+                                "namespace": ns,
+                                "action": "restart",
+                            },
+                        }
+                    )
 
         # 4. Evicted or Failed Pods
         if phase in ("Failed", "Unknown"):
             pod_reason = pod.status.reason or phase
             pod_msg = pod.status.message or f"Pod {pod_name} is in phase {phase}"
-            anomalies.append({
-                "title": f"Pod {pod_reason}: {pod_name}",
-                "namespace": ns,
-                "severity": "critical" if pod_reason == "Evicted" else "warning",
-                "resource_kind": "Pod",
-                "resource_name": pod_name,
-                "pod_name": pod_name,
-                "container_name": "",
-                "reason": pod_reason,
-                "message": pod_msg,
-                "restarts": 0,
-                "recommended_action": "delete_pod",
-                "action_payload": {
-                    "kind": "Pod",
-                    "name": pod_name,
-                    "pod_name": pod_name,
+            anomalies.append(
+                {
+                    "title": f"Pod {pod_reason}: {pod_name}",
                     "namespace": ns,
-                    "action": "delete_pod",
-                },
-            })
+                    "severity": "critical" if pod_reason == "Evicted" else "warning",
+                    "resource_kind": "Pod",
+                    "resource_name": pod_name,
+                    "pod_name": pod_name,
+                    "container_name": "",
+                    "reason": pod_reason,
+                    "message": pod_msg,
+                    "restarts": 0,
+                    "recommended_action": "delete_pod",
+                    "action_payload": {
+                        "kind": "Pod",
+                        "name": pod_name,
+                        "pod_name": pod_name,
+                        "namespace": ns,
+                        "action": "delete_pod",
+                    },
+                }
+            )
 
     # Deduplicate and sync to database
     detected_incidents = []
@@ -285,16 +294,18 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> List[Dict[str, Any]]:
         if existing:
             # Update last seen details
             current_details = dict(existing.details or {})
-            current_details.update({
-                "last_seen": datetime.now(timezone.utc).isoformat(),
-                "restarts": item["restarts"],
-                "message": item["message"],
-            })
+            current_details.update(
+                {
+                    "last_seen": datetime.now(UTC).isoformat(),
+                    "restarts": item["restarts"],
+                    "message": item["message"],
+                }
+            )
             existing.details = current_details
             detected_incidents.append(existing)
         else:
             # Create new incident record
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             new_incident = ClusterIncident(
                 title=item["title"],
                 namespace=item["namespace"],
@@ -346,7 +357,7 @@ async def execute_self_healing(
     initiated_by: str = "user",
     *,
     v1: client.CoreV1Api | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Execute automated remediation action for a detected incident."""
     stmt = select(ClusterIncident).where(ClusterIncident.id == incident_id)
     result = await db.execute(stmt)
@@ -371,7 +382,7 @@ async def execute_self_healing(
     target_name = action_payload.get("name") or details.get("resource_name") or details.get("pod_name")
     namespace = incident.namespace or "default"
 
-    if not details.get("cluster_id") or not details.get("pod_uid"):
+    if not target_name or not details.get("cluster_id") or not details.get("pod_uid"):
         raise ClusterHealConflict("This incident has no verified resource identity. Scan the cluster again.")
     if v1 is None:
         if not is_k8s_available():
@@ -384,7 +395,7 @@ async def execute_self_healing(
     success = False
 
     try:
-        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         if action == "restart" and target_kind in ("Deployment", "Statefulset", "Daemonset"):
             apps = client.AppsV1Api(v1.api_client)
@@ -396,15 +407,18 @@ async def execute_self_healing(
             controller = details.get("controller") or {}
             if kind == "Deployment" and controller.get("kind") == "ReplicaSet":
                 replica_set = await asyncio.to_thread(
-                    apps.read_namespaced_replica_set, name=controller["name"],
-                    namespace=namespace, _request_timeout=(3, 10),
+                    apps.read_namespaced_replica_set,
+                    name=controller["name"],
+                    namespace=namespace,
+                    _request_timeout=(3, 10),
                 )
                 if replica_set.metadata.uid != controller.get("uid"):
                     raise ClusterHealConflict("The incident's ReplicaSet no longer matches.")
                 controller = next(
                     (
                         {"kind": ref.kind, "name": ref.name, "uid": ref.uid}
-                        for ref in replica_set.metadata.owner_references or [] if ref.controller
+                        for ref in replica_set.metadata.owner_references or []
+                        if ref.controller
                     ),
                     {},
                 )
@@ -426,7 +440,9 @@ async def execute_self_healing(
         elif action in ("restart", "delete_pod"):
             pod_to_del = details["pod_name"]
             await asyncio.to_thread(
-                v1.delete_namespaced_pod, name=pod_to_del, namespace=namespace,
+                v1.delete_namespaced_pod,
+                name=pod_to_del,
+                namespace=namespace,
                 _request_timeout=(3, 10),
                 body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=details["pod_uid"])),
             )
@@ -458,7 +474,7 @@ async def execute_self_healing(
     )
 
     if success:
-        details["healed_at"] = datetime.now(timezone.utc).isoformat()
+        details["healed_at"] = datetime.now(UTC).isoformat()
         details["healed_by"] = initiated_by
         details["resolution_note"] = heal_message
         incident.details = details

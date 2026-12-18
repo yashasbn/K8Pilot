@@ -1,5 +1,5 @@
-from fastapi import APIRouter, HTTPException
 import httpx
+from fastapi import APIRouter, HTTPException
 
 from app.core.config import settings
 
@@ -16,7 +16,7 @@ async def cluster_cpu():
 @router.get("/memory")
 async def cluster_memory():
     """Get cluster-wide memory usage from Prometheus."""
-    query = '1 - (sum(node_memory_MemAvailable_bytes) / sum(node_memory_MemTotal_bytes))'
+    query = "1 - (sum(node_memory_MemAvailable_bytes) / sum(node_memory_MemTotal_bytes))"
     return await _query_prometheus(query)
 
 

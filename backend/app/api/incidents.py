@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
@@ -13,9 +13,9 @@ from app.core.monitor import (
     ClusterHealConflict,
     ClusterScanError,
     execute_self_healing,
+    monitor_settings,
     scan_cluster_for_anomalies,
     send_webhook_notification,
-    monitor_settings,
 )
 from app.models.audit import ClusterIncident
 
@@ -29,15 +29,15 @@ class HealRequest(BaseModel):
 class MonitorSettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    auto_heal_enabled: Optional[bool] = None
-    scan_interval_seconds: Optional[int] = None
+    auto_heal_enabled: bool | None = None
+    scan_interval_seconds: int | None = None
 
 
 @router.get("")
 async def list_incidents(
-    status: Optional[str] = Query("open", description="open, resolved, dismissed, or all"),
-    severity: Optional[str] = Query(None, description="critical, warning, info"),
-    namespace: Optional[str] = Query(None),
+    status: str | None = Query("open", description="open, resolved, dismissed, or all"),
+    severity: str | None = Query(None, description="critical, warning, info"),
+    namespace: str | None = Query(None),
     limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
@@ -76,29 +76,34 @@ async def list_incidents(
 async def get_incident_stats(db: AsyncSession = Depends(get_db)):
     """Summary counts of incidents across cluster."""
     # Count open, critical, warning, resolved
-    open_count = await db.scalar(
-        select(func.count(ClusterIncident.id)).where(ClusterIncident.status == "open")
-    ) or 0
+    open_count = await db.scalar(select(func.count(ClusterIncident.id)).where(ClusterIncident.status == "open")) or 0
 
-    critical_count = await db.scalar(
-        select(func.count(ClusterIncident.id)).where(
-            ClusterIncident.status == "open",
-            ClusterIncident.severity == "critical",
+    critical_count = (
+        await db.scalar(
+            select(func.count(ClusterIncident.id)).where(
+                ClusterIncident.status == "open",
+                ClusterIncident.severity == "critical",
+            )
         )
-    ) or 0
+        or 0
+    )
 
-    warning_count = await db.scalar(
-        select(func.count(ClusterIncident.id)).where(
-            ClusterIncident.status == "open",
-            ClusterIncident.severity == "warning",
+    warning_count = (
+        await db.scalar(
+            select(func.count(ClusterIncident.id)).where(
+                ClusterIncident.status == "open",
+                ClusterIncident.severity == "warning",
+            )
         )
-    ) or 0
+        or 0
+    )
 
-    resolved_count = await db.scalar(
-        select(func.count(ClusterIncident.id)).where(
-            ClusterIncident.status.in_(["resolved", "dismissed"])
+    resolved_count = (
+        await db.scalar(
+            select(func.count(ClusterIncident.id)).where(ClusterIncident.status.in_(["resolved", "dismissed"]))
         )
-    ) or 0
+        or 0
+    )
 
     return {
         "open": open_count,
@@ -160,7 +165,7 @@ async def dismiss_incident(
 
     incident.status = "dismissed"
     details = dict(incident.details or {})
-    details["dismissed_at"] = datetime.now(timezone.utc).isoformat()
+    details["dismissed_at"] = datetime.now(UTC).isoformat()
     details["resolution_note"] = "Dismissed by user"
     incident.details = details
 

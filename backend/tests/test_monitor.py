@@ -40,8 +40,10 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         client = kube_client()
         client.list_pod_for_all_namespaces.side_effect = list_pods
         db = SimpleNamespace(commit=AsyncMock())
-        with patch("app.core.monitor.is_k8s_available", return_value=True), \
-             patch("app.core.monitor.get_k8s_client", return_value=client):
+        with (
+            patch("app.core.monitor.is_k8s_available", return_value=True),
+            patch("app.core.monitor.get_k8s_client", return_value=client),
+        ):
             task = asyncio.create_task(scan_cluster_for_anomalies(db))
             try:
                 self.assertTrue(await asyncio.to_thread(started.wait, 2))
@@ -56,9 +58,11 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
     async def test_scan_failure_is_reported(self):
         client = kube_client()
         client.list_pod_for_all_namespaces.side_effect = TimeoutError("unreachable")
-        with patch("app.core.monitor.is_k8s_available", return_value=True), \
-             patch("app.core.monitor.get_k8s_client", return_value=client), \
-             self.assertLogs("k8pilot.monitor", level="ERROR"):
+        with (
+            patch("app.core.monitor.is_k8s_available", return_value=True),
+            patch("app.core.monitor.get_k8s_client", return_value=client),
+            self.assertLogs("k8pilot.monitor", level="ERROR"),
+        ):
             with self.assertRaises(ClusterScanError):
                 await scan_cluster_for_anomalies(Mock())
 
@@ -76,11 +80,21 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             await execute_self_healing(db, 17, v1=current)
         current.delete_namespaced_pod.assert_not_called()
 
+    async def test_heal_refuses_an_incident_without_a_target_name(self):
+        source = kube_client()
+        db, incident = self._heal_db(source)
+        del incident.details["pod_name"]
+        with self.assertRaises(ClusterHealConflict):
+            await execute_self_healing(db, 17, v1=source)
+        source.delete_namespaced_pod.assert_not_called()
+
     async def test_pod_deletion_is_guarded_by_the_recorded_uid(self):
         source = kube_client()
         db, incident = self._heal_db(source)
-        with patch("app.core.monitor.record_audit_log", new_callable=AsyncMock), \
-             patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock):
+        with (
+            patch("app.core.monitor.record_audit_log", new_callable=AsyncMock),
+            patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock),
+        ):
             result = await execute_self_healing(db, 17, v1=source)
 
         kwargs = source.delete_namespaced_pod.call_args.kwargs
@@ -91,7 +105,10 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
 
     def _heal_db(self, source):
         incident = SimpleNamespace(
-            id=17, title="Example", status="open", namespace="default",
+            id=17,
+            title="Example",
+            status="open",
+            namespace="default",
             details={
                 "cluster_id": _cluster_identity(source),
                 "pod_uid": "pod-uid",
