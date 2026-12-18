@@ -87,11 +87,14 @@ K8Pilot/
 
 ## Development
 
-Run the backend regression tests against a running Compose stack:
+Install dev dependencies once, then run the same checks CI runs (lint, type checks, tests):
 
 ```shell
-docker compose exec -T backend python -m unittest discover -s tests -v
+make setup-dev && make check            # macOS/Linux
+.\run.ps1 setup-dev; .\run.ps1 check    # Windows PowerShell
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the end-to-end smoke test and database migration workflow.
 
 ### macOS/Linux
 ```bash

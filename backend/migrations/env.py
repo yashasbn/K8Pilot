@@ -1,8 +1,8 @@
 import asyncio
 from logging.config import fileConfig
 
-from sqlalchemy.ext.asyncio import create_async_engine
 from alembic import context
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import settings
 from app.models import Base
@@ -10,7 +10,7 @@ from app.models import Base
 # Alembic Config object
 config = context.config
 
-if config.config_file_name is not None:
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata

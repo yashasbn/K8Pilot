@@ -3,20 +3,20 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
-from typing import Any, Optional
+from typing import Any
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
 import yaml
+from fastapi import APIRouter, HTTPException
 from kubernetes import utils
-from kubernetes.utils import FailToCreateError
 from kubernetes.client.exceptions import ApiException
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
 from kubernetes.stream import stream
+from kubernetes.utils import FailToCreateError
+from pydantic import BaseModel, Field
 
-from app.core.kubernetes import get_k8s_client, get_apps_client
 from app.core.audit import record_audit_log
+from app.core.kubernetes import get_apps_client, get_k8s_client
 
 router = APIRouter(prefix="/actions", tags=["actions"])
 
@@ -28,8 +28,8 @@ class DeletePodRequest(BaseModel):
 
 
 class ScaleRequest(BaseModel):
-    deployment: Optional[str] = None
-    name: Optional[str] = None
+    deployment: str | None = None
+    name: str | None = None
     kind: str = "Deployment"
     namespace: str = "default"
     replicas: int = Field(ge=0, le=1000)
@@ -37,8 +37,8 @@ class ScaleRequest(BaseModel):
 
 
 class RestartDeploymentRequest(BaseModel):
-    deployment: Optional[str] = None
-    name: Optional[str] = None
+    deployment: str | None = None
+    name: str | None = None
     kind: str = "Deployment"
     namespace: str = "default"
     initiated_by: str = "user"
@@ -134,7 +134,9 @@ async def scale_workload(req: ScaleRequest):
             )
             return {"status": "success", "message": msg}
     except ApiException as e:
-        err_msg = f"{req.kind} '{target_name}' not found in namespace '{req.namespace}'" if e.status == 404 else e.reason
+        err_msg = (
+            f"{req.kind} '{target_name}' not found in namespace '{req.namespace}'" if e.status == 404 else e.reason
+        )
         await record_audit_log(
             action_type="scale",
             resource_kind=req.kind,
@@ -157,18 +159,8 @@ async def restart_workload(req: RestartDeploymentRequest):
     if not target_name:
         raise HTTPException(status_code=400, detail="Missing resource name/deployment")
 
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
-    body = {
-        "spec": {
-            "template": {
-                "metadata": {
-                    "annotations": {
-                        "kubectl.kubernetes.io/restartedAt": now
-                    }
-                }
-            }
-        }
-    }
+    now = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
+    body = {"spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": now}}}}}
 
     kind_lower = req.kind.lower()
     try:
@@ -231,7 +223,9 @@ async def restart_workload(req: RestartDeploymentRequest):
             )
             return {"status": "success", "message": msg}
     except ApiException as e:
-        err_msg = f"{req.kind} '{target_name}' not found in namespace '{req.namespace}'" if e.status == 404 else e.reason
+        err_msg = (
+            f"{req.kind} '{target_name}' not found in namespace '{req.namespace}'" if e.status == 404 else e.reason
+        )
         await record_audit_log(
             action_type="restart",
             resource_kind=req.kind,
@@ -289,7 +283,7 @@ def list_deployment_names(namespace: str = "default"):
 class PodExecRequest(BaseModel):
     name: str
     namespace: str = "default"
-    container: Optional[str] = None
+    container: str | None = None
     command: str
 
 
@@ -357,7 +351,12 @@ def _load_manifest_docs(manifest: str) -> list[dict[str, Any]]:
         if not isinstance(doc, dict):
             raise HTTPException(status_code=400, detail=f"Document {index} is not a Kubernetes object")
         metadata = doc.get("metadata")
-        if not doc.get("apiVersion") or not doc.get("kind") or not isinstance(metadata, dict) or not metadata.get("name"):
+        if (
+            not doc.get("apiVersion")
+            or not doc.get("kind")
+            or not isinstance(metadata, dict)
+            or not metadata.get("name")
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=f"Document {index} must define apiVersion, kind and metadata.name",

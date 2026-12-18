@@ -1,33 +1,34 @@
 import asyncio
-
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Header
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-import httpx
 import json
+import logging
 import re
-import yaml
-from datetime import datetime, timezone
-from sqlalchemy import select, desc, func
+from datetime import UTC, datetime
+
+import httpx
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
+from fastapi.responses import StreamingResponse
+from kubernetes.client.exceptions import ApiException
+from pydantic import BaseModel
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import selectinload
 
-from app.core.config import settings
-from app.core.kubernetes import get_k8s_client, get_apps_client
-from app.core.database import AsyncSessionLocal
-from app.models.chat import ChatSession, ChatMessage
-from app.core.audit import record_audit_log
-from app.api.actions import _ManifestApplyError, _api_error_message, _apply_docs, _load_manifest_docs
+from app.api.actions import _api_error_message, _apply_docs, _load_manifest_docs, _ManifestApplyError
 from app.core.agent import (
     investigate_target,
-    stream_ollama_tokens,
     stream_gemini_tokens,
+    stream_ollama_tokens,
 )
-from kubernetes.client.exceptions import ApiException
+from app.core.audit import record_audit_log
+from app.core.config import settings
+from app.core.database import AsyncSessionLocal
+from app.core.kubernetes import get_apps_client, get_k8s_client
+from app.models.chat import ChatMessage, ChatSession
 
 router = APIRouter(prefix="/ai", tags=["ai"])
+logger = logging.getLogger(__name__)
 
 # Simple registry to keep track of model pull states
-active_pulls = set()
+active_pulls: set[str] = set()
 
 
 class AnalyzeRequest(BaseModel):
@@ -101,24 +102,25 @@ async def list_gemini_models(x_gemini_api_key: str | None = Header(None)):
                 if "no longer available" in description.lower():
                     continue
 
-                models.append({
-                    "name": name,
-                    "displayName": m.get("displayName", name),
-                    "description": description,
-                    "inputTokenLimit": m.get("inputTokenLimit", 0),
-                    "outputTokenLimit": m.get("outputTokenLimit", 0),
-                })
+                models.append(
+                    {
+                        "name": name,
+                        "displayName": m.get("displayName", name),
+                        "description": description,
+                        "inputTokenLimit": m.get("inputTokenLimit", 0),
+                        "outputTokenLimit": m.get("outputTokenLimit", 0),
+                    }
+                )
 
             # Sort: newest/flash first, pro last
+            preference = [("2.5", "flash"), ("2.0", "flash"), ("flash-lite",), ("flash",), ("2.5", "pro"), ("pro",)]
+
             def sort_key(m):
-                n = m["name"]
-                if "2.5" in n and "flash" in n: return 0
-                if "2.0" in n and "flash" in n: return 1
-                if "flash-lite" in n: return 2
-                if "flash" in n: return 3
-                if "2.5" in n and "pro" in n: return 4
-                if "pro" in n: return 5
-                return 6
+                name = m["name"]
+                return next(
+                    (rank for rank, parts in enumerate(preference) if all(p in name for p in parts)),
+                    len(preference),
+                )
 
             models.sort(key=sort_key)
             return {"models": models, "total": len(models)}
@@ -149,7 +151,7 @@ async def pull_model(req: PullRequest, background_tasks: BackgroundTasks):
     """Start pulling an Ollama model in the background."""
     if req.name in active_pulls:
         return {"status": "downloading", "message": f"Model {req.name} is already downloading."}
-    
+
     # Check if already installed
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
@@ -242,11 +244,7 @@ async def get_session(session_id: str):
     """Get a chat session and all its messages."""
     try:
         async with AsyncSessionLocal() as session:
-            stmt = (
-                select(ChatSession)
-                .where(ChatSession.id == session_id)
-                .options(selectinload(ChatSession.messages))
-            )
+            stmt = select(ChatSession).where(ChatSession.id == session_id).options(selectinload(ChatSession.messages))
             result = await session.execute(stmt)
             chat_session = result.scalar_one_or_none()
             if not chat_session:
@@ -306,7 +304,7 @@ async def update_session(session_id: str, req: UpdateSessionRequest):
                 raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
 
             chat_session.title = req.title.strip()
-            chat_session.updated_at = datetime.utcnow()
+            chat_session.updated_at = datetime.now(UTC)
             await session.commit()
             return {"status": "success", "title": chat_session.title}
     except HTTPException:
@@ -317,9 +315,10 @@ async def update_session(session_id: str, req: UpdateSessionRequest):
 
 # ── Action extraction helpers ───────────────────────────────────────────────
 
+
 def is_example_text(full_text: str, match_pos: int) -> bool:
     """Check if action is merely mentioned as a conversational example."""
-    lookback = full_text[max(0, match_pos - 150):match_pos].lower()
+    lookback = full_text[max(0, match_pos - 150) : match_pos].lower()
     indicators = ["for example", "such as", "e.g.", "like this:", "here is an example", "what's your first command"]
     return any(ind in lookback for ind in indicators)
 
@@ -329,7 +328,7 @@ def extract_json_objects(text: str) -> list[dict]:
     results = []
     i = 0
     while i < len(text):
-        if text[i] == '{':
+        if text[i] == "{":
             depth = 0
             in_string = False
             escape = False
@@ -339,19 +338,19 @@ def extract_json_objects(text: str) -> list[dict]:
                 if escape:
                     escape = False
                     continue
-                if ch == '\\' and in_string:
+                if ch == "\\" and in_string:
                     escape = True
                     continue
                 if ch == '"':
                     in_string = not in_string
                     continue
                 if not in_string:
-                    if ch == '{':
+                    if ch == "{":
                         depth += 1
-                    elif ch == '}':
+                    elif ch == "}":
                         depth -= 1
                         if depth == 0:
-                            candidate = text[start:j+1]
+                            candidate = text[start : j + 1]
                             if not is_example_text(text, start):
                                 try:
                                     parsed = json.loads(candidate)
@@ -372,7 +371,7 @@ def extract_json_objects(text: str) -> list[dict]:
 def extract_actions_from_response(response_text: str) -> list[dict]:
     """Extract actionable cluster mutation commands while filtering out illustrative examples."""
     pending_actions = []
-    fence_matches = list(re.finditer(r'`{2,3}(?:action|json|yaml)?\s*\n?(.*?)\n?`{2,3}', response_text, re.DOTALL))
+    fence_matches = list(re.finditer(r"`{2,3}(?:action|json|yaml)?\s*\n?(.*?)\n?`{2,3}", response_text, re.DOTALL))
     for m in fence_matches:
         if not is_example_text(response_text, m.start()):
             extracted = extract_json_objects(m.group(1))
@@ -398,9 +397,7 @@ async def smart_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header(
         async with AsyncSessionLocal() as db_session:
             if session_id:
                 stmt = (
-                    select(ChatSession)
-                    .where(ChatSession.id == session_id)
-                    .options(selectinload(ChatSession.messages))
+                    select(ChatSession).where(ChatSession.id == session_id).options(selectinload(ChatSession.messages))
                 )
                 res = await db_session.execute(stmt)
                 target_session = res.scalar_one_or_none()
@@ -430,9 +427,8 @@ async def smart_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header(
             )
             db_session.add(user_chat_msg)
             await db_session.commit()
-    except Exception as db_err:
-        # Non-fatal: if DB issue occurs, chat continues
-        pass
+    except Exception:
+        logger.exception("Failed to persist chat history; continuing without it")
 
     # Get current cluster context for the AI (aware of target namespace)
     cluster_context = await asyncio.to_thread(_get_cluster_context, req)
@@ -479,7 +475,7 @@ CURRENT CLUSTER STATE:
     # ── Action extraction with safety check ──────────────────────────────────
     def is_example_text(full_text: str, match_pos: int) -> bool:
         """Check if action is merely mentioned as a conversational example."""
-        lookback = full_text[max(0, match_pos - 150):match_pos].lower()
+        lookback = full_text[max(0, match_pos - 150) : match_pos].lower()
         indicators = ["for example", "such as", "e.g.", "like this:", "here is an example", "what's your first command"]
         return any(ind in lookback for ind in indicators)
 
@@ -488,7 +484,7 @@ CURRENT CLUSTER STATE:
         results = []
         i = 0
         while i < len(text):
-            if text[i] == '{':
+            if text[i] == "{":
                 depth = 0
                 in_string = False
                 escape = False
@@ -498,19 +494,19 @@ CURRENT CLUSTER STATE:
                     if escape:
                         escape = False
                         continue
-                    if ch == '\\' and in_string:
+                    if ch == "\\" and in_string:
                         escape = True
                         continue
                     if ch == '"':
                         in_string = not in_string
                         continue
                     if not in_string:
-                        if ch == '{':
+                        if ch == "{":
                             depth += 1
-                        elif ch == '}':
+                        elif ch == "}":
                             depth -= 1
                             if depth == 0:
-                                candidate = text[start:j+1]
+                                candidate = text[start : j + 1]
                                 if not is_example_text(text, start):
                                     try:
                                         parsed = json.loads(candidate)
@@ -530,7 +526,7 @@ CURRENT CLUSTER STATE:
     pending_actions = []
 
     # 1. Check for ```action code fences
-    fence_matches = list(re.finditer(r'`{2,3}(?:action|json|yaml)?\s*\n?(.*?)\n?`{2,3}', response_text, re.DOTALL))
+    fence_matches = list(re.finditer(r"`{2,3}(?:action|json|yaml)?\s*\n?(.*?)\n?`{2,3}", response_text, re.DOTALL))
     for m in fence_matches:
         if not is_example_text(response_text, m.start()):
             extracted = extract_json_objects(m.group(1))
@@ -554,17 +550,17 @@ CURRENT CLUSTER STATE:
                     actions=action_candidates if action_candidates else None,
                 )
                 db_session.add(assistant_msg)
-                
+
                 # Update session updated_at
                 stmt = select(ChatSession).where(ChatSession.id == session_id)
                 res = await db_session.execute(stmt)
                 sess = res.scalar_one_or_none()
                 if sess:
-                    sess.updated_at = datetime.utcnow()
+                    sess.updated_at = datetime.now(UTC)
 
                 await db_session.commit()
-    except Exception as db_err:
-        pass
+    except Exception:
+        logger.exception("Failed to persist chat history; continuing without it")
 
     result_payload = {
         "response": response_text,
@@ -644,8 +640,8 @@ Return ONLY the YAML, no explanations."""
 @router.post("/cost-recommendation")
 async def cost_recommendation(req: AnalyzeRequest, x_gemini_api_key: str | None = Header(None)):
     """Analyze resource usage and recommend cost optimizations."""
-    prompt = f"""You are a Kubernetes cost optimization expert. Analyze the following 
-resource usage data and provide specific recommendations to reduce costs 
+    prompt = f"""You are a Kubernetes cost optimization expert. Analyze the following
+resource usage data and provide specific recommendations to reduce costs
 while maintaining reliability.
 
 {req.context}
@@ -676,7 +672,7 @@ def _get_cluster_context(req: AnalyzeRequest) -> str:
             try:
                 def_pods = v1.list_namespaced_pod(namespace="default")
                 def_list = [f"  - {p.metadata.name} ({p.status.phase})" for p in def_pods.items]
-                context += f"\n\nPods in 'default' namespace:\n" + "\n".join(def_list)
+                context += "\n\nPods in 'default' namespace:\n" + "\n".join(def_list)
             except Exception:
                 pass
 
@@ -694,14 +690,18 @@ def _execute_action(action_data: dict) -> dict:
         name = action_data["name"]
         v1 = get_k8s_client()
         v1.delete_namespaced_pod(name=name, namespace=namespace)
-        return {"status": "success", "message": f"Done! Pod '{name}' has been deleted from namespace '{namespace}'. If it's managed by a Deployment, a new pod will be created automatically."}
+        return {
+            "status": "success",
+            "message": f"Done! Pod '{name}' has been deleted from namespace '{namespace}'. If it's managed by a Deployment, a new pod will be created automatically.",
+        }
 
     elif action == "scale":
         deployment = action_data["deployment"]
         replicas = action_data["replicas"]
         apps = get_apps_client()
         apps.patch_namespaced_deployment_scale(
-            name=deployment, namespace=namespace,
+            name=deployment,
+            namespace=namespace,
             body={"spec": {"replicas": replicas}},
         )
         return {"status": "success", "message": f"Done! Deployment '{deployment}' scaled to {replicas} replicas."}
@@ -709,20 +709,13 @@ def _execute_action(action_data: dict) -> dict:
     elif action == "restart":
         deployment = action_data["deployment"]
         apps = get_apps_client()
-        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        body = {
-            "spec": {
-                "template": {
-                    "metadata": {
-                        "annotations": {
-                            "kubectl.kubernetes.io/restartedAt": now
-                        }
-                    }
-                }
-            }
-        }
+        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        body = {"spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": now}}}}}
         apps.patch_namespaced_deployment(name=deployment, namespace=namespace, body=body)
-        return {"status": "success", "message": f"Done! Deployment '{deployment}' is restarting (rollout restart triggered)."}
+        return {
+            "status": "success",
+            "message": f"Done! Deployment '{deployment}' is restarting (rollout restart triggered).",
+        }
 
     elif action == "delete_namespace":
         name = action_data["name"]
@@ -774,10 +767,8 @@ async def _call_gemini(prompt: str, model: str, api_key: str) -> dict:
             # Format API url using Beta model endpoint
             resp = await client.post(
                 f"https://generativelanguage.googleapis.com/v1/models/{model}:generateContent?key={api_key}",
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}]
-                },
-                headers={"Content-Type": "application/json"}
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                headers={"Content-Type": "application/json"},
             )
             resp.raise_for_status()
             data = resp.json()
@@ -799,7 +790,9 @@ async def _dispatch_llm(prompt: str, model: str | None = None, api_key: str | No
     use_model = model or settings.ollama_model
     if use_model.startswith("gemini-"):
         if not api_key:
-            raise HTTPException(status_code=400, detail="Gemini API Key is missing. Configure it in the UI Settings first.")
+            raise HTTPException(
+                status_code=400, detail="Gemini API Key is missing. Configure it in the UI Settings first."
+            )
         return await _call_gemini(prompt, use_model, api_key)
     return await _call_ollama(prompt, use_model)
 
@@ -811,6 +804,7 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
     is_gemini = use_model.startswith("gemini-")
     if is_gemini and not x_gemini_api_key:
         raise HTTPException(status_code=400, detail="Gemini API Key is missing. Configure it in Settings first.")
+    gemini_api_key = x_gemini_api_key or ""
 
     async def event_generator():
         # 1. Resolve or create persistent ChatSession
@@ -853,7 +847,7 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
                 db_session.add(user_chat_msg)
                 await db_session.commit()
         except Exception:
-            pass
+            logger.exception("Failed to persist chat history; continuing without it")
 
         # Send initial session event
         yield f"event: session\ndata: {json.dumps({'session_id': session_id})}\n\n"
@@ -910,7 +904,7 @@ CURRENT CLUSTER STATE:
         full_response = []
         try:
             if is_gemini:
-                async for chunk in stream_gemini_tokens(full_prompt, use_model, x_gemini_api_key):
+                async for chunk in stream_gemini_tokens(full_prompt, use_model, gemini_api_key):
                     full_response.append(chunk)
                     yield f"event: token\ndata: {json.dumps({'text': chunk})}\n\n"
             else:
@@ -944,10 +938,10 @@ CURRENT CLUSTER STATE:
                     res = await db_session.execute(stmt)
                     sess = res.scalar_one_or_none()
                     if sess:
-                        sess.updated_at = datetime.now(timezone.utc)
+                        sess.updated_at = datetime.now(UTC)
                     await db_session.commit()
         except Exception:
-            pass
+            logger.exception("Failed to persist chat history; continuing without it")
 
         # 7. Final done event
         yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'status': 'completed'})}\n\n"

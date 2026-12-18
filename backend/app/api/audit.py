@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from typing import Optional
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import desc, select, func
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -13,9 +12,9 @@ router = APIRouter(prefix="/audit", tags=["audit"])
 
 @router.get("/logs")
 async def list_audit_logs(
-    namespace: Optional[str] = Query(None),
-    action_type: Optional[str] = Query(None),
-    status: Optional[str] = Query(None),
+    namespace: str | None = Query(None),
+    action_type: str | None = Query(None),
+    status: str | None = Query(None),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),

@@ -1,11 +1,11 @@
 import json
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from fastapi import HTTPException
 import httpx
+from fastapi import HTTPException
 from pydantic import SecretStr, ValidationError
 
 from app.api.incidents import MonitorSettingsUpdate, dismiss_incident, get_monitor_settings
@@ -26,7 +26,7 @@ class IncidentTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(incident.status, "dismissed")
         self.assertEqual(incident.details["message"], "Existing detail")
-        self.assertEqual(datetime.fromisoformat(incident.details["dismissed_at"]).tzinfo, timezone.utc)
+        self.assertEqual(datetime.fromisoformat(incident.details["dismissed_at"]).tzinfo, UTC)
         db.commit.assert_awaited_once()
 
     async def test_dismiss_missing_incident_returns_not_found(self):
@@ -58,12 +58,14 @@ class IncidentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_configured_api_token_is_required_for_incident_settings(self):
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://localhost",
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
         ) as http_client:
             with patch("app.main.settings", k8pilot_api_token=SecretStr("test-token")):
                 rejected = await http_client.get("/api/incidents/settings")
                 accepted = await http_client.get(
-                    "/api/incidents/settings", headers={"Authorization": "Bearer test-token"},
+                    "/api/incidents/settings",
+                    headers={"Authorization": "Bearer test-token"},
                 )
 
         self.assertEqual(rejected.status_code, 401)

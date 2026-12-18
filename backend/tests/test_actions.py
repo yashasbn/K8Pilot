@@ -7,7 +7,7 @@ from kubernetes.config.config_exception import ConfigException
 from kubernetes.utils import FailToCreateError
 from pydantic import SecretStr
 
-from app.api.actions import _ManifestApplyError, _apply_docs
+from app.api.actions import _apply_docs, _ManifestApplyError
 from app.main import app
 
 CONFIGMAP = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "probe"}}
@@ -81,7 +81,8 @@ class ActionEndpointTests(unittest.IsolatedAsyncioTestCase):
         with patch("app.api.actions.get_k8s_client", side_effect=ConfigException("no cluster")):
             async with _api_client() as http_client:
                 response = await http_client.post(
-                    "/api/actions/apply-yaml", json={"manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n"},
+                    "/api/actions/apply-yaml",
+                    json={"manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n"},
                 )
 
         self.assertEqual(response.status_code, 503)

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any
+
 from app.core.database import AsyncSessionLocal
 from app.models.audit import AuditLog
 
@@ -14,9 +15,9 @@ async def record_audit_log(
     resource_name: str,
     namespace: str = "default",
     initiated_by: str = "user",
-    payload: Optional[Any] = None,
+    payload: Any | None = None,
     status: str = "success",
-    message: Optional[str] = None,
+    message: str | None = None,
 ) -> None:
     """Persist a cluster operation to the PostgreSQL audit log."""
     try:

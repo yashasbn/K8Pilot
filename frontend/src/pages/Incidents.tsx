@@ -17,33 +17,7 @@ import {
   RotateCcw,
   Bell,
 } from 'lucide-react'
-
-interface IncidentItem {
-  id: number
-  title: string
-  namespace: string
-  severity: 'critical' | 'warning' | 'info'
-  source: string
-  details: {
-    resource_kind?: string
-    resource_name?: string
-    pod_name?: string
-    container_name?: string
-    reason?: string
-    message?: string
-    restarts?: number
-    recommended_action?: string
-    action_payload?: Record<string, any>
-    detected_at?: string
-    last_seen?: string
-    healed_at?: string
-    healed_by?: string
-    resolution_note?: string
-    [key: string]: any
-  } | null
-  status: 'open' | 'resolved' | 'dismissed'
-  created_at: string | null
-}
+import { type IncidentItem, matchesIncidentSearch } from '../lib/incidents'
 
 export default function Incidents() {
   const navigate = useNavigate()
@@ -161,17 +135,7 @@ export default function Incidents() {
   })
 
   // Filtered incidents
-  const filteredIncidents = incidents.filter((inc) => {
-    if (!search) return true
-    const q = search.toLowerCase()
-    return (
-      inc.title.toLowerCase().includes(q) ||
-      inc.namespace.toLowerCase().includes(q) ||
-      inc.details?.resource_name?.toLowerCase().includes(q) ||
-      inc.details?.pod_name?.toLowerCase().includes(q) ||
-      inc.details?.reason?.toLowerCase().includes(q)
-    )
-  })
+  const filteredIncidents = incidents.filter((inc) => matchesIncidentSearch(inc, search))
 
   return (
     <div className="space-y-6">

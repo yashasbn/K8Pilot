@@ -1,6 +1,7 @@
-.PHONY: help cluster-up cluster-down infra-up infra-down monitoring logs backend frontend dev clean
+.PHONY: help cluster-up cluster-down infra-up infra-down monitoring logs backend frontend dev clean setup-dev lint typecheck test check
 
 cluster_compose = docker compose -f docker-compose.yml -f docker-compose.cluster.yml
+PY ?= $(CURDIR)/backend/.venv/bin/python
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -60,7 +61,27 @@ dev: cluster-up ## Start the full local stack with its Minikube cluster
 	cluster_ip=$$(minikube ip --profile K8Pilot) && \
 		kubectl --kubeconfig infra/docker/kube-config.local.yaml config set-cluster K8Pilot --server="https://$$cluster_ip:8443"
 	api_token="$${K8PILOT_API_TOKEN:-$$(openssl rand -hex 32)}" && \
-		K8PILOT_API_TOKEN="$$api_token" $(cluster_compose) up -d --build --wait
+		K8PILOT_API_TOKEN="$$api_token" $(cluster_compose) up -d --build --renew-anon-volumes --wait
+
+# ─── Quality Checks ──────────────────────────────────────────────────
+
+setup-dev: ## Create backend/.venv and install backend + frontend dev dependencies
+	cd backend && python3 -m venv .venv && .venv/bin/python -m pip install -q -r requirements-dev.txt
+	cd frontend && npm ci
+
+lint: ## Lint backend (ruff) and frontend (eslint)
+	cd backend && $(PY) -m ruff check . && $(PY) -m ruff format --check .
+	cd frontend && npm run lint
+
+typecheck: ## Type-check backend (mypy) and frontend (tsc)
+	cd backend && $(PY) -m mypy
+	cd frontend && npm run typecheck
+
+test: ## Run backend (unittest + coverage) and frontend (vitest) tests
+	cd backend && $(PY) -m coverage run -m unittest discover -s tests && $(PY) -m coverage report
+	cd frontend && npm test
+
+check: lint typecheck test ## Run every check CI runs
 
 # ─── Sample Workloads ────────────────────────────────────────────────
 

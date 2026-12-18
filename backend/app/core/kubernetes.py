@@ -2,6 +2,7 @@ import logging
 
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
+
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -98,5 +99,3 @@ def switch_kube_context(context_name: str) -> dict:
     _k8s_available = False
     available = _ensure_config()
     return {"active_context": _active_context, "connected": available}
-
-

@@ -1,21 +1,18 @@
 """create initial persistence tables
 
 Revision ID: 6c7d9b3b1d2b
-Revises: 
+Revises:
 Create Date: 2026-11-22 08:09:47.107397
 
 """
-from typing import Sequence, Union
 
-from alembic import op
-import sqlalchemy as sa
-
+from collections.abc import Sequence
 
 # revision identifiers, used by Alembic.
-revision: str = '6c7d9b3b1d2b'
-down_revision: Union[str, None] = None
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+revision: str = "6c7d9b3b1d2b"
+down_revision: str | None = None
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import Optional
-
 import httpx
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings
@@ -18,8 +16,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
 
     # Kubernetes
-    kube_config_path: Optional[str] = None  # None = use default ~/.kube/config
-    kube_context: Optional[str] = None
+    kube_config_path: str | None = None  # None = use default ~/.kube/config
+    kube_context: str | None = None
 
     # Prometheus
     prometheus_url: str = "http://localhost:9090"

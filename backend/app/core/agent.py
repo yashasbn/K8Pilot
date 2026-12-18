@@ -4,15 +4,16 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from collections.abc import AsyncGenerator
+
 import httpx
 from kubernetes.client.exceptions import ApiException
 
 from app.core.config import settings
 from app.core.kubernetes import (
-    get_k8s_client,
     get_apps_client,
     get_custom_objects_client,
+    get_k8s_client,
     is_k8s_available,
 )
 
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 # ── Kubernetes Inspection Tools ─────────────────────────────────────────────
+
 
 def tool_get_pod_status(name: str, namespace: str = "default") -> dict:
     """Fetch status, container states, restart counts, and conditions for a pod."""
@@ -29,7 +31,7 @@ def tool_get_pod_status(name: str, namespace: str = "default") -> dict:
         v1 = get_k8s_client()
         pod = v1.read_namespaced_pod(name=name, namespace=namespace)
         containers = []
-        for cs in (pod.status.container_statuses or []):
+        for cs in pod.status.container_statuses or []:
             state = "unknown"
             reason = ""
             if cs.state.waiting:
@@ -40,17 +42,18 @@ def tool_get_pod_status(name: str, namespace: str = "default") -> dict:
                 reason = cs.state.terminated.reason or f"Exit {cs.state.terminated.exit_code}"
             elif cs.state.running:
                 state = "running"
-            containers.append({
-                "name": cs.name,
-                "ready": cs.ready,
-                "restart_count": cs.restart_count,
-                "state": state,
-                "reason": reason,
-                "image": cs.image,
-            })
+            containers.append(
+                {
+                    "name": cs.name,
+                    "ready": cs.ready,
+                    "restart_count": cs.restart_count,
+                    "state": state,
+                    "reason": reason,
+                    "image": cs.image,
+                }
+            )
         conditions = [
-            {"type": c.type, "status": c.status, "reason": c.reason or ""}
-            for c in (pod.status.conditions or [])
+            {"type": c.type, "status": c.status, "reason": c.reason or ""} for c in (pod.status.conditions or [])
         ]
         return {
             "name": name,
@@ -92,13 +95,15 @@ def tool_get_pod_events(name: str, namespace: str = "default") -> list[dict]:
         )
         result = []
         for ev in events.items:
-            result.append({
-                "type": ev.type,
-                "reason": ev.reason,
-                "message": ev.message,
-                "count": ev.count or 1,
-                "last_timestamp": ev.last_timestamp.isoformat() if ev.last_timestamp else "",
-            })
+            result.append(
+                {
+                    "type": ev.type,
+                    "reason": ev.reason,
+                    "message": ev.message,
+                    "count": ev.count or 1,
+                    "last_timestamp": ev.last_timestamp.isoformat() if ev.last_timestamp else "",
+                }
+            )
         return result
     except ApiException:
         return []
@@ -112,8 +117,7 @@ def tool_get_deployment_status(name: str, namespace: str = "default") -> dict:
         apps = get_apps_client()
         dep = apps.read_namespaced_deployment(name=name, namespace=namespace)
         conditions = [
-            {"type": c.type, "status": c.status, "message": c.message or ""}
-            for c in (dep.status.conditions or [])
+            {"type": c.type, "status": c.status, "message": c.message or ""} for c in (dep.status.conditions or [])
         ]
         return {
             "name": name,
@@ -134,23 +138,24 @@ def tool_get_cluster_metrics() -> dict:
         return {"metrics_available": False}
     try:
         custom_api = get_custom_objects_client()
-        node_metrics = custom_api.list_cluster_custom_object(
-            group="metrics.k8s.io", version="v1beta1", plural="nodes"
-        )
+        node_metrics = custom_api.list_cluster_custom_object(group="metrics.k8s.io", version="v1beta1", plural="nodes")
         nodes = []
         for n in node_metrics.get("items", []):
             usage = n.get("usage", {})
-            nodes.append({
-                "node": n.get("metadata", {}).get("name"),
-                "cpu": usage.get("cpu"),
-                "memory": usage.get("memory"),
-            })
+            nodes.append(
+                {
+                    "node": n.get("metadata", {}).get("name"),
+                    "cpu": usage.get("cpu"),
+                    "memory": usage.get("memory"),
+                }
+            )
         return {"metrics_available": True, "nodes": nodes}
     except Exception:
         return {"metrics_available": False}
 
 
 # ── Autonomous ReAct Investigation Loop ─────────────────────────────────────
+
 
 async def investigate_target(
     user_query: str,
@@ -281,7 +286,9 @@ async def investigate_target(
     }
 
     # Store full assembled evidence in an attribute for prompt generation
-    evidence_text = "\n\n".join(evidence_parts) if evidence_parts else "No specific pod or deployment targets identified."
+    evidence_text = (
+        "\n\n".join(evidence_parts) if evidence_parts else "No specific pod or deployment targets identified."
+    )
     yield {
         "type": "evidence_assembled",
         "evidence": evidence_text,
@@ -289,6 +296,7 @@ async def investigate_target(
 
 
 # ── Token Streaming Helpers ─────────────────────────────────────────────────
+
 
 async def stream_ollama_tokens(prompt: str, model: str) -> AsyncGenerator[str, None]:
     """Stream token chunks directly from Ollama."""

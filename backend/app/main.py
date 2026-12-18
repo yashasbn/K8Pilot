@@ -9,7 +9,7 @@ from kubernetes.config.config_exception import ConfigException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
-from app.api import cluster, metrics, ai, health, actions, audit, incidents
+from app.api import actions, ai, audit, cluster, health, incidents, metrics
 from app.core.config import settings
 from app.core.database import init_db
 from app.core.monitor import start_monitor, stop_monitor
@@ -51,9 +51,7 @@ def require_api_token(
     credentials: HTTPAuthorizationCredentials | None = Security(HTTPBearer(auto_error=False)),
 ) -> None:
     expected = settings.k8pilot_api_token.get_secret_value()
-    if expected and (
-        credentials is None or not compare_digest(credentials.credentials.encode(), expected.encode())
-    ):
+    if expected and (credentials is None or not compare_digest(credentials.credentials.encode(), expected.encode())):
         raise HTTPException(
             status_code=401,
             detail="Invalid or missing API token",

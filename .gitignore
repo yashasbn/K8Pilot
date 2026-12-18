@@ -11,3 +11,8 @@ scratch/
 /infra/docker/kube-config.yaml
 /infra/docker/kube-config.local.yaml
 
+.coverage
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
