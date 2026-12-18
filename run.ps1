@@ -113,6 +113,11 @@ function Help-Target {
     Write-Host "  tunnel            Run minikube tunnel (allows LoadBalancer access)"
     Write-Host "  dashboard         Open minikube Kubernetes dashboard"
     Write-Host "  clean             Full cleanup (cluster-down and infra-down)"
+    Write-Host "  setup-dev         Create backend\.venv and install backend + frontend dev dependencies"
+    Write-Host "  lint              Lint backend (ruff) and frontend (eslint)"
+    Write-Host "  typecheck         Type-check backend (mypy) and frontend (tsc)"
+    Write-Host "  test              Run backend (unittest + coverage) and frontend (vitest) tests"
+    Write-Host "  check             Run every check CI runs"
 }
 
 function ClusterUp-Target {
@@ -240,7 +245,7 @@ function Dev-Target {
                 $rng.Dispose()
             }
         }
-        docker compose -f docker-compose.yml -f docker-compose.cluster.yml up -d --build --wait
+        docker compose -f docker-compose.yml -f docker-compose.cluster.yml up -d --build --renew-anon-volumes --wait
         if ($LASTEXITCODE -ne 0) { throw "Docker Compose failed to start the application (exit $LASTEXITCODE)." }
     } finally {
         $env:K8PILOT_API_TOKEN = $previousToken
@@ -284,6 +289,56 @@ function Clean-Target {
     Write-Success "Clean up complete."
 }
 
+function Invoke-Checked {
+    param([string]$Dir, [string]$Exe, [string[]]$Arguments)
+    Push-Location (Join-Path $PSScriptRoot $Dir)
+    try {
+        & $Exe @Arguments
+        if ($LASTEXITCODE -ne 0) { throw "'$Exe $($Arguments -join ' ')' failed (exit $LASTEXITCODE)." }
+    } finally {
+        Pop-Location
+    }
+}
+
+function Get-BackendPython {
+    $venvPython = Join-Path $PSScriptRoot "backend\.venv\Scripts\python.exe"
+    if (-not (Test-Path $venvPython)) { throw "backend\.venv not found. Run '.\run.ps1 setup-dev' first." }
+    return $venvPython
+}
+
+function SetupDev-Target {
+    Write-Header "Installing Development Dependencies"
+    Invoke-Checked "backend" "python" @("-m", "venv", ".venv")
+    Invoke-Checked "backend" (Get-BackendPython) @("-m", "pip", "install", "-q", "-r", "requirements-dev.txt")
+    Invoke-Checked "frontend" "npm" @("ci")
+    Write-Success "Development dependencies installed."
+}
+
+function Lint-Target {
+    Write-Header "Linting"
+    $py = Get-BackendPython
+    Invoke-Checked "backend" $py @("-m", "ruff", "check", ".")
+    Invoke-Checked "backend" $py @("-m", "ruff", "format", "--check", ".")
+    Invoke-Checked "frontend" "npm" @("run", "lint")
+    Write-Success "Lint passed."
+}
+
+function Typecheck-Target {
+    Write-Header "Type Checking"
+    Invoke-Checked "backend" (Get-BackendPython) @("-m", "mypy")
+    Invoke-Checked "frontend" "npm" @("run", "typecheck")
+    Write-Success "Type checks passed."
+}
+
+function Test-Target {
+    Write-Header "Running Tests"
+    $py = Get-BackendPython
+    Invoke-Checked "backend" $py @("-m", "coverage", "run", "-m", "unittest", "discover", "-s", "tests")
+    Invoke-Checked "backend" $py @("-m", "coverage", "report")
+    Invoke-Checked "frontend" "npm" @("test")
+    Write-Success "Tests passed."
+}
+
 # Main Command Dispatcher
 switch ($Command.ToLower()) {
     "help"             { Help-Target }
@@ -302,6 +357,11 @@ switch ($Command.ToLower()) {
     "tunnel"           { Tunnel-Target }
     "dashboard"        { Dashboard-Target }
     "clean"            { Clean-Target }
+    "setup-dev"        { SetupDev-Target }
+    "lint"             { Lint-Target }
+    "typecheck"        { Typecheck-Target }
+    "test"             { Test-Target }
+    "check"            { Lint-Target; Typecheck-Target; Test-Target }
     default {
         Write-ErrorMsg "Unknown command: '$Command'"
         Write-Host ""
