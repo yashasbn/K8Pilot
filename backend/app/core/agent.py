@@ -75,6 +75,11 @@ def tool_get_pod_status(name: str, namespace: str = "default") -> dict:
             "node_name": pod.spec.node_name or "unassigned",
             "containers": containers,
             "conditions": conditions,
+            "persistent_volume_claims": [
+                volume.persistent_volume_claim.claim_name
+                for volume in pod.spec.volumes or []
+                if volume.persistent_volume_claim
+            ],
         }
     except ApiException as e:
         return {"error": f"Pod '{name}' not found: {e.reason}"}
@@ -179,6 +184,47 @@ def tool_get_deployment_pods(name: str, namespace: str = "default", limit: int =
         return {"error": f"Could not list pods for deployment '{name}': {e.reason}"}
 
 
+def tool_get_pvc_status(name: str, namespace: str = "default") -> dict:
+    """Fetch a claim's binding state and warning events."""
+    if not is_k8s_available():
+        return {"error": "Cluster not connected"}
+    try:
+        v1 = get_k8s_client()
+        claim = v1.read_namespaced_persistent_volume_claim(name=name, namespace=namespace)
+        events = v1.list_namespaced_event(
+            namespace=namespace, field_selector=f"involvedObject.uid={claim.metadata.uid},type=Warning"
+        )
+        return {
+            "name": name,
+            "phase": claim.status.phase,
+            "storage_class": claim.spec.storage_class_name,
+            "volume_name": claim.spec.volume_name,
+            "warning_events": [{"reason": e.reason, "message": e.message} for e in events.items],
+        }
+    except ApiException as e:
+        return {"error": f"Could not inspect persistent volume claim '{name}': {e.reason}"}
+
+
+def tool_get_service_status(name: str, namespace: str = "default") -> dict:
+    """Fetch a service selector, its endpoints, and namespace pod labels."""
+    if not is_k8s_available():
+        return {"error": "Cluster not connected"}
+    try:
+        v1 = get_k8s_client()
+        service = v1.read_namespaced_service(name=name, namespace=namespace)
+        endpoints = v1.read_namespaced_endpoints(name=name, namespace=namespace)
+        pods = v1.list_namespaced_pod(namespace=namespace, limit=100)
+        return {
+            "name": name,
+            "selector": service.spec.selector or {},
+            "ready_endpoints": [address.ip for subset in endpoints.subsets or [] for address in subset.addresses or []],
+            "pods": [{"name": p.metadata.name, "labels": p.metadata.labels or {}} for p in pods.items],
+            "pods_truncated": bool(pods.metadata._continue),
+        }
+    except ApiException as e:
+        return {"error": f"Could not inspect service '{name}': {e.reason}"}
+
+
 def tool_get_cluster_metrics() -> dict:
     """Fetch live CPU and Memory pressure from metrics.k8s.io."""
     if not is_k8s_available():
@@ -266,6 +312,18 @@ async def _inspect_pod(pod_name: str, namespace: str, evidence_parts: list[str])
             "summary": f"Pod '{pod_name}' is {phase} ({len(containers)} containers).",
         }
         evidence_parts.append(f"Pod Status ({pod_name}):\n{json.dumps(status_data, indent=2)}")
+        for claim in status_data.get("persistent_volume_claims", []):
+            yield {"type": "tool_call", "tool": "get_pvc_status", "args": {"name": claim, "namespace": namespace}}
+            claim_data = await asyncio.to_thread(tool_get_pvc_status, claim, namespace)
+            if "error" in claim_data:
+                yield {"type": "tool_result", "tool": "get_pvc_status", "summary": claim_data["error"]}
+            else:
+                yield {
+                    "type": "tool_result",
+                    "tool": "get_pvc_status",
+                    "summary": f"Persistent volume claim '{claim}' is {claim_data['phase']}.",
+                }
+                evidence_parts.append(f"Persistent Volume Claim ({claim}):\n{json.dumps(claim_data, indent=2)}")
     else:
         yield {
             "type": "tool_result",
@@ -322,11 +380,12 @@ async def investigate_target(
     """
     namespace, pod_matches, dep_matches = parse_targets(user_query)
     dep_matches = dep_matches[:_MAX_DEPLOYMENTS]
+    service_matches = _unique_names(re.findall(rf"\bservices?(?:\s+|/){_NAME}", user_query, re.IGNORECASE))[:2]
 
     evidence_parts: list[str] = []
 
-    if pod_matches or dep_matches:
-        targets_str = ", ".join(pod_matches + dep_matches)
+    if pod_matches or dep_matches or service_matches:
+        targets_str = ", ".join(pod_matches + dep_matches + service_matches)
         yield {
             "type": "thought",
             "content": f"Investigating target resource(s) '{targets_str}' in namespace '{namespace}'...",
@@ -338,6 +397,23 @@ async def investigate_target(
         }
 
     pods_to_inspect = list(pod_matches[:_MAX_PODS])
+
+    for service_name in service_matches:
+        yield {
+            "type": "tool_call",
+            "tool": "get_service_status",
+            "args": {"name": service_name, "namespace": namespace},
+        }
+        service_data = await asyncio.to_thread(tool_get_service_status, service_name, namespace)
+        if "error" in service_data:
+            yield {"type": "tool_result", "tool": "get_service_status", "summary": service_data["error"]}
+        else:
+            yield {
+                "type": "tool_result",
+                "tool": "get_service_status",
+                "summary": f"Service '{service_name}' has {len(service_data['ready_endpoints'])} ready endpoints.",
+            }
+            evidence_parts.append(f"Service Status ({service_name}):\n{json.dumps(service_data, indent=2)}")
 
     for dep_name in dep_matches:
         yield {

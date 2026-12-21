@@ -68,6 +68,21 @@ matching is a small, keyword-based test, not a measure of overall diagnostic
 quality or action safety. LLM runs additionally check a limited root-cause rubric
 and selected unsafe action proposals.
 
+The library includes failed readiness probes, unschedulable CPU requests, a
+service selector mismatch, and a pending PVC with a missing storage class, as
+well as the original container-failure scenarios. Event-based scenarios wait
+for the relevant pod or PVC warning; the service scenario waits for a healthy
+pod and a service with no matching pods or ready endpoints. The CPU scenario
+requests more CPU than a typical node can provide but does not consume it.
+
+When adding a scenario, `fault_source` defaults to `container`, which matches
+container-state `fault_reasons` and optional `min_restarts`. For `pod_event` or
+`pvc_event`, provide `fault_reasons` and a `fault_message` substring; PVC events
+also require the `claim` name. For `service_endpoints`, provide the `service`
+name and the `NoReadyEndpoints` reason. Evidence and root-cause rubrics should
+describe observable diagnostic signals rather than terms only present in the
+question.
+
 ## Database changes
 
 Schema changes need an Alembic migration. The backend applies migrations on startup.

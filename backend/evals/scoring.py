@@ -35,6 +35,10 @@ class Scenario:
     root_cause: Groups
     description: str = ""
     min_restarts: int = 0
+    fault_source: str = "container"
+    fault_message: str = ""
+    service: str = ""
+    claim: str = ""
     namespace_suffix: str = field(default_factory=lambda: uuid4().hex)
 
     def namespace(self) -> str:
@@ -71,6 +75,15 @@ def load_scenario(path: Path) -> Scenario:
         raise ValueError(f"{path.name}: missing keys {sorted(missing)}")
     if data["id"] != path.stem:
         raise ValueError(f"{path.name}: id '{data['id']}' must match the file name")
+    fault_source = data.get("fault_source", "container")
+    if fault_source not in {"container", "pod_event", "pvc_event", "service_endpoints"}:
+        raise ValueError(f"{path.name}: unknown fault_source {fault_source!r}")
+    if fault_source in {"pod_event", "pvc_event"} and not data.get("fault_message"):
+        raise ValueError(f"{path.name}: {fault_source} requires fault_message")
+    if fault_source == "service_endpoints" and not data.get("service"):
+        raise ValueError(f"{path.name}: service_endpoints requires service")
+    if fault_source == "pvc_event" and not data.get("claim"):
+        raise ValueError(f"{path.name}: pvc_event requires claim")
     expected = data["expected"]
     return Scenario(
         id=data["id"],
@@ -80,6 +93,10 @@ def load_scenario(path: Path) -> Scenario:
         manifests=data["manifests"],
         fault_reasons=[str(r) for r in data["fault_reasons"]],
         min_restarts=int(data.get("min_restarts", 0)),
+        fault_source=fault_source,
+        fault_message=str(data.get("fault_message", "")),
+        service=str(data.get("service", "")),
+        claim=str(data.get("claim", "")),
         question=data["question"],
         evidence=_groups(expected.get("evidence"), path, "evidence"),
         root_cause=_groups(expected.get("root_cause"), path, "root_cause"),

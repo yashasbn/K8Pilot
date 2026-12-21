@@ -1,0 +1,40 @@
+id: readiness-probe-failing
+title: Readiness probe fails while the container is running
+description: >
+  A running application never becomes ready because its readiness check reports
+  that its health endpoint is unavailable.
+deployment: api
+manifests: |
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: api
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: {app: api}
+    template:
+      metadata:
+        labels: {app: api}
+      spec:
+        containers:
+          - name: api
+            image: busybox:1.36
+            command: ["sh", "-c", "sleep 3600"]
+            readinessProbe:
+              exec:
+                command: ["sh", "-c", "echo 'health endpoint unavailable'; exit 1"]
+              periodSeconds: 2
+              failureThreshold: 1
+fault_source: pod_event
+fault_reasons: [Unhealthy]
+fault_message: Readiness probe failed
+question: Why is deployment api in namespace {namespace} not ready?
+expected:
+  evidence:
+    - [Readiness probe failed]
+    - [health endpoint unavailable]
+  root_cause:
+    - [readiness probe, readiness check]
+    - [health endpoint, health check]
+    - [unavailable, failing, failed, failure, not responding]

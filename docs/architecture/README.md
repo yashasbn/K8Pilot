@@ -1,0 +1,137 @@
+# K8Pilot architecture
+
+These diagrams describe the current implementation, not the planned grounded
+diagnosis or safe-remediation architecture.
+
+## Local deployment
+
+```mermaid
+flowchart LR
+    User["Operator"]
+    Gemini["Gemini API (optional)"]
+    Hook["HTTPS webhook (optional)"]
+    K8s["Kubernetes API"]
+
+    subgraph Compose["Local Docker Compose"]
+        UI["React UI / Vite proxy"]
+        API["FastAPI backend"]
+        DB[("PostgreSQL")]
+        Redis["Redis"]
+        Ollama["Ollama (local LLM)"]
+        Prom["Prometheus"]
+    end
+
+    User -->|"browser"| UI
+    UI -->|"/api and /health"| API
+    API -->|"Kubernetes client"| K8s
+    API -->|"read and write"| DB
+    API -->|"health check"| Redis
+    API -->|"inference"| Ollama
+    API -->|"PromQL queries and health check"| Prom
+    API -. "selected Gemini model" .-> Gemini
+    API -. "incident notification" .-> Hook
+```
+
+- [`docker-compose.yml`](../../docker-compose.yml) defines the local services.
+  The cluster-enabled [Compose overlay](../../docker-compose.cluster.yml)
+  mounts a generated kubeconfig into the backend and connects it to the
+  Minikube network.
+- The [Vite proxy](../../frontend/vite.config.ts) forwards API requests and,
+  when configured, adds the backend bearer token. The frontend is intended for
+  trusted local users; the token is not per-user authentication.
+- PostgreSQL stores application records. The backend applies Alembic migrations
+  at startup. Redis is currently used by the backend health check.
+- The backend can query the configured Prometheus for metrics. Available
+  metrics depend on that Prometheus instance's scrape targets; the local
+  Compose stack does not itself include Grafana or a cluster metrics stack.
+- Gemini and webhook calls are optional external integrations. When Gemini is
+  selected, the investigation prompt, including gathered cluster context, is
+  sent to the Gemini API.
+
+## Streaming investigation
+
+```mermaid
+sequenceDiagram
+    actor User as Operator
+    participant UI as React UI / Vite proxy
+    participant API as FastAPI AI route
+    participant DB as PostgreSQL
+    participant Agent as Investigation agent
+    participant K8s as Kubernetes API
+    participant LLM as Ollama or Gemini
+
+    User->>UI: Ask a question
+    UI->>API: POST /api/ai/stream
+    API->>DB: Save session and user message
+    API->>Agent: Investigate targets in the question
+    Agent->>K8s: Read targeted resources, events and logs
+    K8s-->>Agent: Investigation evidence
+    Agent-->>API: Investigation steps
+    API-->>UI: Stream investigation steps
+    API->>K8s: Gather cluster context
+    API->>LLM: Prompt with question, history and evidence
+    LLM-->>API: Response tokens
+    API-->>UI: Stream response tokens
+    API->>API: Extract proposed actions from response
+    API-->>UI: Stream action candidates, if any
+    API->>DB: Save assistant response and candidates
+    UI-->>User: Show response and any action candidates
+```
+
+The agent uses target parsing and read-only inspection tools to gather
+evidence; it is not yet a model-directed tool-calling loop. Investigation steps
+and tokens reach the UI as server-sent events through FastAPI and the Vite
+proxy. Chat persistence failures are logged and do not stop streaming.
+
+The UI presents AI action candidates for confirmation before calling the
+execute-action endpoint. Other mutation endpoints and optional incident
+auto-healing also exist; there is not yet a single enforced approval, policy,
+verification, and rollback lifecycle for every mutation.
+
+Sources: [AI route](../../backend/app/api/ai.py),
+[investigation agent](../../backend/app/core/agent.py),
+[AI chat UI](../../frontend/src/pages/AIChat.tsx), and
+[action routes](../../backend/app/api/actions.py).
+
+## Monitoring and incidents
+
+```mermaid
+flowchart LR
+    Timer["Monitor or manual scan"] --> Scan["Scan Kubernetes pods"]
+    Scan --> K8s["Kubernetes API"]
+    Scan --> Incidents[("Incident records")]
+    Scan -. "new incident" .-> Hook["Configured HTTPS webhook"]
+    UI["Incidents UI"] --> API["Incidents API"]
+    API -->|"read incidents"| Incidents
+    API -->|"manual healing request"| Heal["Self-healing handler"]
+    Scan -. "auto-healing enabled" .-> Heal
+    Heal -->|"restart or delete pod"| K8s
+```
+
+Auto-healing is disabled by default. When enabled, eligible detected incidents
+can trigger the self-healing handler; an operator can also request healing
+manually. See the [monitor](../../backend/app/core/monitor.py) and
+[incident routes](../../backend/app/api/incidents.py).
+
+## Evaluation harness
+
+```mermaid
+flowchart LR
+    Scenarios["Scenario YAML"] --> Harness["Evaluation CLI"]
+    Harness -->|"create namespace and deploy fault"| Cluster["Disposable Kubernetes cluster"]
+    Cluster -->|"observed fault"| Harness
+    Harness --> Agent["Investigation agent"]
+    Agent -->|"read evidence"| Cluster
+    Agent --> Harness
+    Harness -. "optional diagnosis" .-> Ollama["Ollama"]
+    Harness --> Score["Evidence and diagnosis rubrics"]
+    Score --> Results["JSON and Markdown scorecards"]
+    Harness -->|"delete owned namespace unless kept"| Cluster
+```
+
+The [evaluation CLI](../../backend/evals/run.py) calls the investigation
+functions directly; it does not require the web UI. The harness uses fresh
+namespaces on a disposable cluster, and can score evidence without a model.
+Root-cause and evidence scores use keyword groups, so a passing score is not a
+guarantee that a diagnosis is correct or an action is safe. See
+[CONTRIBUTING.md](../../CONTRIBUTING.md#sre-evaluation-scenarios) for how to run it.
