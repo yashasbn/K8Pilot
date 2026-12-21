@@ -88,9 +88,12 @@ The [diagnosis engine](../../backend/app/core/diagnosis.py) adds source-attribut
 findings to the evidence shared by chat and the evaluation harness. It compares
 Service selectors with labels of targeted Pods present in the Service inspection,
 links OOM terminations to the named container's current memory limit, and reports
-CPU requests for scheduler-confirmed CPU shortages. These observations do not
-establish peak memory use, remaining node capacity, or the accuracy of the
-model's explanation.
+CPU requests for scheduler-confirmed CPU shortages. It also reports missing
+ConfigMaps and image-pull categories from current kubelet waiting messages and
+missing StorageClass warnings for pending PVCs. Warning events can be stale,
+image-pull messages can be ambiguous, and these observations do not establish
+peak memory use, remaining node capacity, or the accuracy of the model's
+explanation.
 
 The UI presents AI action candidates for confirmation before calling the
 execute-action endpoint. Other mutation endpoints and optional incident

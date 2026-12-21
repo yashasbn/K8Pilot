@@ -10,7 +10,7 @@ import httpx
 from kubernetes.client.exceptions import ApiException
 
 from app.core.config import settings
-from app.core.diagnosis import resource_findings, selector_findings
+from app.core.diagnosis import resource_findings, selector_findings, storage_findings
 from app.core.kubernetes import (
     get_apps_client,
     get_custom_objects_client,
@@ -202,6 +202,7 @@ def tool_get_pvc_status(name: str, namespace: str = "default") -> dict:
             "storage_class": claim.spec.storage_class_name,
             "volume_name": claim.spec.volume_name,
             "warning_events": [{"reason": e.reason, "message": e.message} for e in events.items],
+            "findings": storage_findings(claim, events.items),
         }
     except ApiException as e:
         return {"error": f"Could not inspect persistent volume claim '{name}': {e.reason}"}
