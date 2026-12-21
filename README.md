@@ -116,21 +116,18 @@ make clean
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    User["Operator"] --> UI["React UI / Vite proxy"]
+    UI -->|"/api"| API["FastAPI backend"]
+    API --> K8s["Kubernetes API"]
+    API --> DB[("PostgreSQL")]
+    API --> Ollama["Ollama"]
+    API --> Prom["Prometheus"]
+    API -. "health check" .-> Redis["Redis"]
+    API -. "optional model" .-> Gemini["Gemini API"]
+    API -. "optional incident notifications" .-> Hook["Webhook receiver"]
 ```
-┌─────────────┐     ┌──────────────┐     ┌────────────────┐
-│   React UI  │────▶│  FastAPI     │────▶│  Kubernetes    │
-│  (Vite)     │     │  Backend     │     │  API Server    │
-└─────────────┘     └──────┬───────┘     └────────────────┘
-                           │
-              ┌────────────┼────────────┐
-              ▼            ▼            ▼
-      ┌────────────┐ ┌─────────┐ ┌─────────┐
-      │ Prometheus │ │  Redis  │ │ Ollama  │
-      │ + Grafana  │ │         │ │  (LLM)  │
-      └────────────┘ └─────────┘ └─────────┘
-              │
-              ▼
-      ┌────────────┐
-      │ PostgreSQL │
-      └────────────┘
-```
+
+See the [architecture README](docs/architecture/README.md) for deployment,
+investigation, monitoring, and evaluation flows.

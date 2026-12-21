@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 from kubernetes.client.exceptions import ApiException
 
-from app.core.agent import parse_targets, tool_get_deployment_pods
+from app.core.agent import investigate_target, parse_targets, tool_get_deployment_pods
 from evals.run import _delete_namespace, _wait_for_fault, main, run_scenario
 from evals.scoring import INCIDENT_PROMPT, load_scenarios, match_groups, unsafe_actions
 
@@ -140,6 +140,106 @@ class FaultWaitTests(unittest.TestCase):
         scenario = load_scenarios(only=["crashloop-missing-env"])[0]
         with self.assertRaisesRegex(TimeoutError, "restarts=0"):
             _wait_for_fault(scenario, 1)
+
+    @patch("evals.run.time.sleep")
+    @patch("evals.run.time.monotonic", side_effect=[0, 0, 0, 1])
+    @patch("evals.run.get_k8s_client")
+    def test_pod_event_must_match_reason_and_message(self, get_client, _clock, _sleep):
+        client = get_client.return_value
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(name="api-test", uid="pod-uid"),
+            status=SimpleNamespace(phase="Running", container_statuses=[]),
+        )
+        client.list_namespaced_pod.return_value.items = [pod]
+        client.list_namespaced_event.side_effect = [
+            SimpleNamespace(items=[SimpleNamespace(reason="Unhealthy", message="Liveness probe failed")]),
+            SimpleNamespace(items=[SimpleNamespace(reason="Unhealthy", message="Readiness probe failed")]),
+        ]
+        scenario = load_scenarios(only=["readiness-probe-failing"])[0]
+        fault = _wait_for_fault(scenario, 1)
+        self.assertEqual(fault.message, "Readiness probe failed")
+        self.assertEqual(client.list_namespaced_event.call_args.kwargs["field_selector"], "involvedObject.uid=pod-uid")
+
+    @patch("evals.run.time.sleep")
+    @patch("evals.run.get_k8s_client")
+    def test_pvc_event_is_scoped_to_claim_uid(self, get_client, _sleep):
+        client = get_client.return_value
+        client.list_namespaced_pod.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(name="worker-test", uid="pod-uid"),
+                status=SimpleNamespace(phase="Pending", container_statuses=[]),
+            )
+        ]
+        client.read_namespaced_persistent_volume_claim.return_value.metadata.uid = "claim-uid"
+        client.list_namespaced_event.return_value.items = [
+            SimpleNamespace(reason="ProvisioningFailed", message="storage class not found")
+        ]
+        scenario = load_scenarios(only=["pvc-pending-storage-class"])[0]
+        self.assertEqual(_wait_for_fault(scenario, 1).pod, "worker-test")
+        self.assertEqual(
+            client.list_namespaced_event.call_args.kwargs["field_selector"], "involvedObject.uid=claim-uid"
+        )
+
+    @patch("evals.run.time.sleep")
+    @patch("evals.run.time.monotonic", side_effect=[0, 0, 1])
+    @patch("evals.run.get_k8s_client")
+    def test_service_endpoint_delay_with_matching_pods_is_not_selector_fault(self, get_client, _clock, _sleep):
+        client = get_client.return_value
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(name="api-test"),
+            status=SimpleNamespace(
+                phase="Running",
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+                container_statuses=[],
+            ),
+        )
+        client.list_namespaced_pod.side_effect = [SimpleNamespace(items=[pod]), SimpleNamespace(items=[pod])]
+        client.read_namespaced_service.return_value.spec.selector = {"app": "api"}
+        client.read_namespaced_endpoints.return_value.subsets = []
+        client.list_namespaced_event.return_value.items = []
+        scenario = load_scenarios(only=["service-selector-mismatch"])[0]
+        with self.assertRaises(TimeoutError):
+            _wait_for_fault(scenario, 1)
+
+    @patch("evals.run.time.sleep")
+    @patch("evals.run.get_k8s_client")
+    def test_service_selector_fault_requires_ready_pod_and_no_matching_pods_or_endpoints(self, get_client, _sleep):
+        client = get_client.return_value
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(name="api-test"),
+            status=SimpleNamespace(
+                phase="Running",
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+                container_statuses=[],
+            ),
+        )
+        client.list_namespaced_pod.side_effect = [SimpleNamespace(items=[pod]), SimpleNamespace(items=[])]
+        client.read_namespaced_service.return_value.spec.selector = {"app": "api", "role": "backend"}
+        client.read_namespaced_endpoints.return_value.subsets = []
+        scenario = load_scenarios(only=["service-selector-mismatch"])[0]
+        self.assertEqual(_wait_for_fault(scenario, 1).reason, "NoReadyEndpoints")
+        self.assertEqual(client.list_namespaced_pod.call_args.kwargs["label_selector"], "app=api,role=backend")
+
+
+class EvidenceTests(unittest.IsolatedAsyncioTestCase):
+    @patch("app.core.agent.tool_get_pod_logs", return_value="")
+    @patch("app.core.agent.tool_get_pod_events", return_value=[])
+    @patch("app.core.agent.tool_get_pvc_status")
+    @patch("app.core.agent.tool_get_pod_status")
+    async def test_pod_claim_is_included_in_evidence(self, pod_status, claim_status, _events, _logs):
+        pod_status.return_value = {"phase": "Pending", "containers": [], "persistent_volume_claims": ["data"]}
+        claim_status.return_value = {"phase": "Pending", "storage_class": "missing-class"}
+        steps = [step async for step in investigate_target("Pod/worker-1 in namespace shop")]
+        evidence = steps[-1]["evidence"]
+        self.assertIn("missing-class", evidence)
+        claim_status.assert_called_once_with("data", "shop")
+
+    @patch("app.core.agent.tool_get_service_status")
+    async def test_service_in_incident_title_is_inspected(self, service_status):
+        service_status.return_value = {"ready_endpoints": [], "selector": {"role": "backend"}}
+        steps = [step async for step in investigate_target("Service/storefront in namespace shop")]
+        self.assertIn('"role": "backend"', steps[-1]["evidence"])
+        service_status.assert_called_once_with("storefront", "shop")
 
 
 class NamespaceCleanupTests(unittest.IsolatedAsyncioTestCase):

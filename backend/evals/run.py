@@ -110,9 +110,44 @@ def _wait_for_fault(scenario: Scenario, timeout_s: int) -> Fault:
         observations = []
         for pod in pods:
             observations.append(f"{pod.metadata.name}: {pod.status.phase}")
+            if scenario.fault_source in {"pod_event", "pvc_event"}:
+                uid = pod.metadata.uid
+                if scenario.fault_source == "pvc_event":
+                    try:
+                        claim = v1.read_namespaced_persistent_volume_claim(scenario.claim, ns)
+                    except ApiException as exc:
+                        if exc.status != 404:
+                            raise
+                        continue
+                    uid = claim.metadata.uid
+                events = v1.list_namespaced_event(ns, field_selector=f"involvedObject.uid={uid}").items
+                for event in events:
+                    if event.reason in wanted and scenario.fault_message.lower() in (event.message or "").lower():
+                        return Fault(pod=pod.metadata.name, reason=event.reason, message=event.message or "")
+            if scenario.fault_source == "service_endpoints":
+                ready = any(c.type == "Ready" and c.status == "True" for c in pod.status.conditions or [])
+                if ready:
+                    try:
+                        service = v1.read_namespaced_service(scenario.service, ns)
+                        endpoints = v1.read_namespaced_endpoints(scenario.service, ns)
+                    except ApiException as exc:
+                        if exc.status != 404:
+                            raise
+                    else:
+                        selector = service.spec.selector or {}
+                        matching = (
+                            v1.list_namespaced_pod(
+                                ns, label_selector=",".join(f"{key}={value}" for key, value in selector.items())
+                            ).items
+                            if selector
+                            else []
+                        )
+                        addresses = [a for subset in endpoints.subsets or [] for a in subset.addresses or []]
+                        if selector and not matching and not addresses and "NoReadyEndpoints" in wanted:
+                            return Fault(pod=pod.metadata.name, reason="NoReadyEndpoints", message="No ready endpoints")
             for cs in pod.status.container_statuses or []:
                 states = [cs.state.waiting, cs.state.terminated, cs.last_state.terminated if cs.last_state else None]
-                if (cs.restart_count or 0) >= scenario.min_restarts:
+                if scenario.fault_source == "container" and (cs.restart_count or 0) >= scenario.min_restarts:
                     matched = next((s for s in states if s is not None and s.reason in wanted), None)
                     if matched:
                         return Fault(pod=pod.metadata.name, reason=matched.reason, message=matched.message or "")
@@ -186,11 +221,14 @@ async def run_scenario(scenario: Scenario, model: str | None, fault_timeout_s: i
         await asyncio.to_thread(_deploy, scenario)
         fault = await asyncio.to_thread(_wait_for_fault, scenario, fault_timeout_s)
         print(f"    fault observed on {fault.pod}: {fault.reason}", flush=True)
+        title = f"{fault.reason}: {fault.pod}"
+        if scenario.service:
+            title = f"Service/{scenario.service}: {fault.reason}"
         queries = {
             "question": scenario.question.format(namespace=scenario.namespace()),
             "incident": INCIDENT_PROMPT.format(
                 incident_id=1,
-                title=f"{fault.reason}: {fault.pod}",
+                title=title,
                 namespace=scenario.namespace(),
                 pod=fault.pod,
                 reason=fault.reason,

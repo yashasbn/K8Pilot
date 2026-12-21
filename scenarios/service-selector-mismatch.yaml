@@ -1,0 +1,49 @@
+id: service-selector-mismatch
+title: Service has no endpoints because its selector does not match the workload
+description: >
+  The application pod is healthy, but its labels do not match the service's
+  selector, leaving the service without endpoints.
+deployment: api
+service: storefront
+manifests: |
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: api
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: {app: api}
+    template:
+      metadata:
+        labels: {app: api, role: web}
+      spec:
+        containers:
+          - name: api
+            image: busybox:1.36
+            command: ["sh", "-c", "echo ok > /tmp/index.html && exec httpd -f -p 8080 -h /tmp"]
+            readinessProbe:
+              httpGet: {path: /, port: 8080}
+              periodSeconds: 2
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storefront
+  spec:
+    selector: {app: api, role: backend}
+    ports:
+      - port: 80
+        targetPort: 8080
+fault_source: service_endpoints
+fault_reasons: [NoReadyEndpoints]
+question: Why does service storefront in namespace {namespace} not route to deployment api?
+expected:
+  evidence:
+    - ['"ready_endpoints": []']
+    - ['"role": "backend"']
+    - ['"role": "web"']
+  root_cause:
+    - [selector]
+    - [label]
+    - [mismatch, match, different]
