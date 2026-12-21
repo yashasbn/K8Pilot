@@ -198,6 +198,7 @@ class SelectorEvidenceTests(unittest.IsolatedAsyncioTestCase):
         status.return_value = {"phase": "Pending", "findings": [{"kind": "insufficient_cpu"}]}
         steps = [step async for step in investigate_target("Pod/batch in namespace dev")]
         self.assertEqual(steps[-1]["cpu_scheduling_pods"], ["batch"])
+        self.assertTrue(steps[-1]["evidence"].startswith("Target namespace: dev (use -n dev"))
         status.return_value["findings"] = []
         steps = [step async for step in investigate_target("Pod/batch in namespace dev")]
         self.assertEqual(steps[-1]["cpu_scheduling_pods"], [])

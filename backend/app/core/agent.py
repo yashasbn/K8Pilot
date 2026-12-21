@@ -487,7 +487,9 @@ async def investigate_target(
     }
 
     evidence_text = (
-        "\n\n".join(evidence_parts) if evidence_parts else "No specific pod or deployment targets identified."
+        f"Target namespace: {namespace} (use -n {namespace} in any kubectl command)\n\n" + "\n\n".join(evidence_parts)
+        if evidence_parts
+        else "No specific pod or deployment targets identified."
     )
     yield {
         "type": "evidence_assembled",
