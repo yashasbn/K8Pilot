@@ -1,7 +1,7 @@
 # K8Pilot architecture
 
-These diagrams describe the current implementation, not the planned grounded
-diagnosis or safe-remediation architecture.
+These diagrams describe the current implementation, not the planned
+safe-remediation architecture.
 
 ## Local deployment
 
@@ -66,6 +66,7 @@ sequenceDiagram
     API->>Agent: Investigate targets in the question
     Agent->>K8s: Read targeted resources, events and logs
     K8s-->>Agent: Investigation evidence
+    Agent->>Agent: Derive findings from resource fields
     Agent-->>API: Investigation steps
     API-->>UI: Stream investigation steps
     API->>K8s: Gather cluster context
@@ -82,6 +83,14 @@ The agent uses target parsing and read-only inspection tools to gather
 evidence; it is not yet a model-directed tool-calling loop. Investigation steps
 and tokens reach the UI as server-sent events through FastAPI and the Vite
 proxy. Chat persistence failures are logged and do not stop streaming.
+
+The [diagnosis engine](../../backend/app/core/diagnosis.py) adds source-attributed
+findings to the evidence shared by chat and the evaluation harness. It compares
+Service selectors with labels of targeted Pods present in the Service inspection,
+links OOM terminations to the named container's current memory limit, and reports
+CPU requests for scheduler-confirmed CPU shortages. These observations do not
+establish peak memory use, remaining node capacity, or the accuracy of the
+model's explanation.
 
 The UI presents AI action candidates for confirmation before calling the
 execute-action endpoint. Other mutation endpoints and optional incident

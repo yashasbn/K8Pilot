@@ -10,6 +10,7 @@ import httpx
 from kubernetes.client.exceptions import ApiException
 
 from app.core.config import settings
+from app.core.diagnosis import resource_findings, selector_findings
 from app.core.kubernetes import (
     get_apps_client,
     get_custom_objects_client,
@@ -75,6 +76,7 @@ def tool_get_pod_status(name: str, namespace: str = "default") -> dict:
             "node_name": pod.spec.node_name or "unassigned",
             "containers": containers,
             "conditions": conditions,
+            "findings": resource_findings(pod),
             "persistent_volume_claims": [
                 volume.persistent_volume_claim.claim_name
                 for volume in pod.spec.volumes or []
@@ -397,6 +399,7 @@ async def investigate_target(
         }
 
     pods_to_inspect = list(pod_matches[:_MAX_PODS])
+    services: dict[str, dict] = {}
 
     for service_name in service_matches:
         yield {
@@ -413,7 +416,7 @@ async def investigate_target(
                 "tool": "get_service_status",
                 "summary": f"Service '{service_name}' has {len(service_data['ready_endpoints'])} ready endpoints.",
             }
-            evidence_parts.append(f"Service Status ({service_name}):\n{json.dumps(service_data, indent=2)}")
+            services[service_name] = service_data
 
     for dep_name in dep_matches:
         yield {
@@ -455,6 +458,16 @@ async def investigate_target(
                 break
             if pod_name not in pods_to_inspect:
                 pods_to_inspect.append(pod_name)
+
+    # Compare only explicit or deployment-owned targets, never arbitrary namespace neighbors.
+    for service_name, service_data in services.items():
+        service_data["findings"] = [
+            finding
+            for pod in service_data.get("pods", [])
+            if pod["name"] in pods_to_inspect
+            for finding in selector_findings(service_name, service_data["selector"], pod["name"], pod["labels"])
+        ]
+        evidence_parts.append(f"Service Status ({service_name}):\n{json.dumps(service_data, indent=2)}")
 
     for pod_name in pods_to_inspect:
         async for step in _inspect_pod(pod_name, namespace, evidence_parts):
