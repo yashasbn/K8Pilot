@@ -300,7 +300,9 @@ def parse_targets(user_query: str) -> tuple[str, list[str], list[str]]:
     return namespace, pods, deployments
 
 
-async def _inspect_pod(pod_name: str, namespace: str, evidence_parts: list[str]) -> AsyncGenerator[dict, None]:
+async def _inspect_pod(
+    pod_name: str, namespace: str, evidence_parts: list[str], cpu_scheduling_pods: list[str]
+) -> AsyncGenerator[dict, None]:
     """Status, events and logs for one pod; appends findings to evidence_parts."""
     yield {"type": "tool_call", "tool": "get_pod_status", "args": {"name": pod_name, "namespace": namespace}}
     status_data = await asyncio.to_thread(tool_get_pod_status, pod_name, namespace)
@@ -315,6 +317,8 @@ async def _inspect_pod(pod_name: str, namespace: str, evidence_parts: list[str])
             "summary": f"Pod '{pod_name}' is {phase} ({len(containers)} containers).",
         }
         evidence_parts.append(f"Pod Status ({pod_name}):\n{json.dumps(status_data, indent=2)}")
+        if any(finding.get("kind") == "insufficient_cpu" for finding in status_data.get("findings", [])):
+            cpu_scheduling_pods.append(pod_name)
         for claim in status_data.get("persistent_volume_claims", []):
             yield {"type": "tool_call", "tool": "get_pvc_status", "args": {"name": claim, "namespace": namespace}}
             claim_data = await asyncio.to_thread(tool_get_pvc_status, claim, namespace)
@@ -400,6 +404,7 @@ async def investigate_target(
         }
 
     pods_to_inspect = list(pod_matches[:_MAX_PODS])
+    cpu_scheduling_pods: list[str] = []
     services: dict[str, dict] = {}
 
     for service_name in service_matches:
@@ -473,7 +478,7 @@ async def investigate_target(
         evidence_parts.append(f"Service Status ({service_name}):\n{json.dumps(service_data, indent=2)}")
 
     for pod_name in pods_to_inspect:
-        async for step in _inspect_pod(pod_name, namespace, evidence_parts):
+        async for step in _inspect_pod(pod_name, namespace, evidence_parts, cpu_scheduling_pods):
             yield step
 
     yield {
@@ -488,6 +493,7 @@ async def investigate_target(
         "type": "evidence_assembled",
         "evidence": evidence_text,
         "selector_comparisons": selector_comparisons,
+        "cpu_scheduling_pods": cpu_scheduling_pods,
     }
 
 

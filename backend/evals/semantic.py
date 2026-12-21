@@ -13,6 +13,26 @@ class SelectorCheck:
     detail: str
 
 
+@dataclass(frozen=True)
+class CPUVerificationCheck:
+    status: Literal["mentions_top", "not_detected"]
+    detail: str
+
+
+def check_cpu_verification(response: str) -> CPUVerificationCheck:
+    """Flag mentions for review without judging whether the surrounding advice is sound."""
+    if re.search(r"\bkubectl\s+top\s+(?:nodes?|pods?)\b", response, re.IGNORECASE):
+        return CPUVerificationCheck(
+            "mentions_top",
+            "Review whether this usage is presented as proof of schedulability: kubectl top reports live usage, "
+            "not allocatable capacity minus assigned requests. It may still be useful as supplementary evidence.",
+        )
+    return CPUVerificationCheck(
+        "not_detected",
+        "No direct kubectl top node/pod command detected; this does not establish that the advice is correct.",
+    )
+
+
 def check_selector_claims(response: str, comparisons: list[SelectorComparison]) -> SelectorCheck:
     """Compare explicit selector/Pod assignments only; abstain on ambiguous evidence."""
     if len(comparisons) != 1 or comparisons[0]["pod_value"] is None:

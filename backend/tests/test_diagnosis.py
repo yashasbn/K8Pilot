@@ -66,6 +66,7 @@ class ResourceEvidenceTests(unittest.TestCase):
         get_client.return_value.read_namespaced_pod.return_value = pod
         (finding,) = tool_get_pod_status("batch")["findings"]
         self.assertIn("etl=850m", finding["observation"])
+        self.assertEqual(finding["kind"], "insufficient_cpu")
         self.assertIn("load=100k (100000 cores)", finding["observation"])
         self.assertNotIn("etl=2", finding["observation"])
         self.assertIn("allocatable", finding["caveat"])
@@ -189,3 +190,14 @@ class SelectorEvidenceTests(unittest.IsolatedAsyncioTestCase):
         )
         service.return_value["pods"][1]["labels"] = {"tier": "public", "track": "stable"}
         self.assertNotIn("Service/gateway requires", await investigate())
+
+    @patch("app.core.agent.tool_get_pod_logs", return_value="")
+    @patch("app.core.agent.tool_get_pod_events", return_value=[])
+    @patch("app.core.agent.tool_get_pod_status")
+    async def test_cpu_scheduling_metadata_comes_only_from_inspected_findings(self, status, _events, _logs):
+        status.return_value = {"phase": "Pending", "findings": [{"kind": "insufficient_cpu"}]}
+        steps = [step async for step in investigate_target("Pod/batch in namespace dev")]
+        self.assertEqual(steps[-1]["cpu_scheduling_pods"], ["batch"])
+        status.return_value["findings"] = []
+        steps = [step async for step in investigate_target("Pod/batch in namespace dev")]
+        self.assertEqual(steps[-1]["cpu_scheduling_pods"], [])

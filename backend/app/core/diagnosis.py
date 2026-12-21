@@ -1,7 +1,7 @@
 """Read-only findings derived from Kubernetes fields, independent of model output."""
 
 import re
-from typing import NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from kubernetes.client import CoreV1Event, V1ContainerStatus, V1PersistentVolumeClaim, V1Pod
 from kubernetes.utils.quantity import parse_quantity
@@ -20,6 +20,7 @@ class Finding(TypedDict):
     observation: str
     caveat: NotRequired[str]
     selector_comparison: NotRequired[SelectorComparison]
+    kind: NotRequired[Literal["insufficient_cpu"]]
 
 
 def selector_findings(service: str, selector: dict[str, str], pod: str, labels: dict[str, str]) -> list[Finding]:
@@ -155,6 +156,7 @@ def resource_findings(pod: V1Pod) -> list[Finding]:
                 requests.append(f"{container.name}={cpu} ({parse_quantity(cpu):f} cores)")
         findings.append(
             {
+                "kind": "insufficient_cpu",
                 "source": (
                     "status.conditions[PodScheduled].message, spec.containers.resources.requests.cpu "
                     "and spec.initContainers.resources.requests.cpu"

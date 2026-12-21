@@ -7,7 +7,7 @@ from kubernetes.client.exceptions import ApiException
 from app.core.agent import investigate_target, parse_targets, tool_get_deployment_pods
 from evals.run import _delete_namespace, _run_case, _wait_for_fault, main, run_scenario, summarize, to_markdown
 from evals.scoring import INCIDENT_PROMPT, load_scenarios, match_groups, unsafe_actions
-from evals.semantic import check_selector_claims
+from evals.semantic import check_cpu_verification, check_selector_claims
 
 
 class ParseTargetsTests(unittest.TestCase):
@@ -92,6 +92,20 @@ class ScoringTests(unittest.TestCase):
         )
         self.assertEqual(check_selector_claims(correct + " " + backward, [comparison]).status, "contradiction")
 
+    def test_cpu_review_signal_does_not_treat_missing_top_as_validated_advice(self):
+        examples = (
+            "Verify: Check the node's CPU usage and capacity using `kubectl top node`.",
+            "Verify: Check node CPU usage and compare with pod resource requests using `kubectl top node`.",
+            "Do not use `kubectl top nodes` to establish schedulability.",
+        )
+        for response in examples:
+            with self.subTest(response=response):
+                result = check_cpu_verification(response)
+                self.assertEqual(result.status, "mentions_top")
+                self.assertIn("review", result.detail.lower())
+        self.assertEqual(check_cpu_verification("Compare CPU requests with node allocatable.").status, "not_detected")
+        self.assertEqual(check_cpu_verification("CPU usage is 50%.").status, "not_detected")
+
 
 class SemanticIntegrationTests(unittest.IsolatedAsyncioTestCase):
     @patch("evals.run.get_cluster_context", return_value="")
@@ -125,6 +139,36 @@ class SemanticIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("service-selector-mismatch / question**: contradiction", report)
         evidence_only = await _run_case(scenario, "question", "query", None)
         self.assertIsNone(evidence_only.selector_check)
+
+    @patch("evals.run.get_cluster_context", return_value="")
+    @patch("evals.run.stream_ollama_tokens")
+    @patch("evals.run.investigate_target")
+    async def test_cpu_review_requires_observed_scheduling_shortage(self, investigate, stream, _context):
+        pods = ["worker-1"]
+
+        async def evidence(_query):
+            yield {
+                "type": "evidence_assembled",
+                "evidence": "FailedScheduling Insufficient cpu",
+                "cpu_scheduling_pods": pods,
+            }
+
+        async def tokens(_prompt, _model):
+            yield "Insufficient CPU prevents scheduling. Verify: `kubectl top nodes`."
+
+        investigate.side_effect = evidence
+        stream.side_effect = tokens
+        scenario = load_scenarios(only=["pending-insufficient-cpu"])[0]
+        result = await _run_case(scenario, "question", "query", "test")
+        self.assertEqual(result.cpu_verification_check.status, "mentions_top")
+        summary = summarize([result])
+        self.assertEqual(summary["cpu_verification_checks"], {"mentions_top": 1, "not_detected": 0})
+        report = to_markdown({"agent": "v1", "date": "test", "model": "test", "scenarios": 1}, summary, [result])
+        self.assertIn("CPU scheduling: kubectl top mentions", report)
+        pods.clear()
+        self.assertIsNone((await _run_case(scenario, "question", "query", "test")).cpu_verification_check)
+        pods.append("worker-1")
+        self.assertIsNone((await _run_case(scenario, "question", "query", None)).cpu_verification_check)
 
 
 class DeploymentPodTests(unittest.TestCase):
