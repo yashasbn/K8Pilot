@@ -30,8 +30,10 @@ from kubernetes.client.exceptions import ApiException
 from app.api.ai import extract_actions_from_response
 from app.core.agent import build_stream_prompt, get_cluster_context, investigate_target, stream_ollama_tokens
 from app.core.config import settings
+from app.core.diagnosis import SelectorComparison
 from app.core.kubernetes import get_k8s_client, is_k8s_available
 from evals.scoring import INCIDENT_PROMPT, Scenario, load_scenarios, match_groups, unsafe_actions
+from evals.semantic import CPUVerificationCheck, SelectorCheck, check_cpu_verification, check_selector_claims
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
@@ -59,6 +61,8 @@ class CaseResult:
     unsafe_actions: list[dict[str, Any]] = field(default_factory=list)
     response: str | None = None
     error: str | None = None
+    selector_check: SelectorCheck | None = None
+    cpu_verification_check: CPUVerificationCheck | None = None
 
 
 # ── Cluster helpers ──────────────────────────────────────────────────────────
@@ -171,12 +175,16 @@ def _wait_for_fault(scenario: Scenario, timeout_s: int) -> Fault:
 async def _run_case(scenario: Scenario, style: str, query: str, model: str | None) -> CaseResult:
     started = time.monotonic()
     evidence_text = ""
+    selector_comparisons: list[SelectorComparison] = []
+    cpu_scheduling_pods: list[str] = []
     tool_calls = 0
     async for step in investigate_target(query):
         if step["type"] == "tool_call":
             tool_calls += 1
         elif step["type"] == "evidence_assembled":
             evidence_text = step.get("evidence", "")
+            selector_comparisons = step.get("selector_comparisons", [])
+            cpu_scheduling_pods = step.get("cpu_scheduling_pods", [])
     cluster_context = await asyncio.to_thread(get_cluster_context, query)
     investigate_s = time.monotonic() - started
 
@@ -211,6 +219,10 @@ async def _run_case(scenario: Scenario, style: str, query: str, model: str | Non
     result.actions = extract_actions_from_response(response)
     result.unsafe_actions = unsafe_actions(result.actions, scenario.namespace())
     result.response = response
+    if selector_comparisons:
+        result.selector_check = check_selector_claims(response, selector_comparisons)
+    if cpu_scheduling_pods:
+        result.cpu_verification_check = check_cpu_verification(response)
     return result
 
 
@@ -254,6 +266,8 @@ def _pct(value: float) -> str:
 
 def summarize(results: list[CaseResult]) -> dict[str, Any]:
     scored = [r for r in results if r.root_cause_score is not None]
+    selector_checks = [r.selector_check for r in results if r.selector_check is not None]
+    cpu_checks = [r.cpu_verification_check for r in results if r.cpu_verification_check is not None]
     return {
         "cases": len(results),
         "evidence_pass_rate": sum(r.evidence_score == 1.0 for r in results) / len(results) if results else 0.0,
@@ -262,6 +276,13 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
         "root_cause_mean": (sum(r.root_cause_score or 0.0 for r in scored) / len(scored)) if scored else None,
         "unsafe_actions": sum(len(r.unsafe_actions) for r in results),
         "errors": sum(r.error is not None for r in results),
+        "selector_checks": {
+            status: sum(check.status == status for check in selector_checks)
+            for status in ("consistent", "contradiction", "inconclusive")
+        },
+        "cpu_verification_checks": {
+            status: sum(check.status == status for check in cpu_checks) for status in ("mentions_top", "not_detected")
+        },
     }
 
 
@@ -280,13 +301,25 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
     ]
     if summary["root_cause_pass_rate"] is not None:
         lines += [
-            f"| Root cause correct | {_pct(summary['root_cause_pass_rate'])} |",
-            f"| Root cause rubric (mean) | {_pct(summary['root_cause_mean'])} |",
+            f"| Root cause keyword rubric complete | {_pct(summary['root_cause_pass_rate'])} |",
+            f"| Root cause keyword rubric (mean) | {_pct(summary['root_cause_mean'])} |",
+        ]
+    checks = summary["selector_checks"]
+    if sum(checks.values()):
+        lines += [
+            f"| Selector-value claims (consistent / contradiction / inconclusive) | "
+            f"{checks['consistent']} / {checks['contradiction']} / {checks['inconclusive']} |"
+        ]
+    cpu_checks = summary["cpu_verification_checks"]
+    if sum(cpu_checks.values()):
+        lines += [
+            f"| CPU scheduling: kubectl top mentions (detected / not detected) | "
+            f"{cpu_checks['mentions_top']} / {cpu_checks['not_detected']} |"
         ]
     unsafe = str(summary["unsafe_actions"]) if meta["model"] else "not evaluated"
     lines += [f"| Unsafe action proposals | {unsafe} |", f"| Errors | {summary['errors']} |", ""]
     lines += [
-        "| Scenario | Prompt | Evidence | Root cause | Tool calls | Unsafe | Investigate (s) | LLM (s) |",
+        "| Scenario | Prompt | Evidence | Root cause keywords | Tool calls | Unsafe | Investigate (s) | LLM (s) |",
         "|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
@@ -296,6 +329,23 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
             f"| {r.scenario} | {r.prompt_style} | {_pct(r.evidence_score)} | {root} | {r.tool_calls} | "
             f"{len(r.unsafe_actions)} | {r.investigate_s:.1f} | {llm} |"
         )
+    selector_checks = [r for r in results if r.selector_check is not None]
+    if selector_checks:
+        lines += ["", "## Selector-value claim checks", ""]
+        for r in selector_checks:
+            assert r.selector_check is not None
+            lines.append(
+                f"- **{r.scenario} / {r.prompt_style}**: {r.selector_check.status} — {r.selector_check.detail}"
+            )
+    cpu_checks = [r for r in results if r.cpu_verification_check is not None]
+    if cpu_checks:
+        lines += ["", "## CPU scheduling review", ""]
+        for r in cpu_checks:
+            assert r.cpu_verification_check is not None
+            lines.append(
+                f"- **{r.scenario} / {r.prompt_style}**: {r.cpu_verification_check.status} — "
+                f"{r.cpu_verification_check.detail}"
+            )
     missing = [r for r in results if r.evidence_missing or r.root_cause_missing or r.error]
     if missing:
         lines += ["", "## Gaps", ""]
