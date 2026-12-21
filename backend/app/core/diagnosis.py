@@ -7,10 +7,19 @@ from kubernetes.client import CoreV1Event, V1ContainerStatus, V1PersistentVolume
 from kubernetes.utils.quantity import parse_quantity
 
 
+class SelectorComparison(TypedDict):
+    service: str
+    pod: str
+    key: str
+    service_value: str
+    pod_value: str | None
+
+
 class Finding(TypedDict):
     source: str
     observation: str
     caveat: NotRequired[str]
+    selector_comparison: NotRequired[SelectorComparison]
 
 
 def selector_findings(service: str, selector: dict[str, str], pod: str, labels: dict[str, str]) -> list[Finding]:
@@ -23,6 +32,13 @@ def selector_findings(service: str, selector: dict[str, str], pod: str, labels: 
             {
                 "source": "Service.spec.selector and Pod.metadata.labels",
                 "observation": f"Service/{service} requires {key}={expected}; Pod/{pod} {actual}.",
+                "selector_comparison": {
+                    "service": service,
+                    "pod": pod,
+                    "key": key,
+                    "service_value": expected,
+                    "pod_value": labels.get(key),
+                },
             }
         )
     return findings

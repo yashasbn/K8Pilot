@@ -68,6 +68,14 @@ matching is a small, keyword-based test, not a measure of overall diagnostic
 quality or action safety. LLM runs additionally check a limited root-cause rubric
 and selected unsafe action proposals.
 
+For a single observed Service/Pod label mismatch, LLM scorecards also compare
+explicit selector and Pod label value claims against the actual investigation
+evidence. Results are reported separately as consistent, contradiction, or
+inconclusive; they do not change the keyword scores or CI exit status. This
+conservative check does not evaluate arbitrary paraphrases, multiple mismatches,
+missing labels, code blocks, or the overall diagnosis. Inconclusive is not a
+pass, and every result still needs human review.
+
 The library includes failed readiness probes, unschedulable CPU requests, a
 service selector mismatch, and a pending PVC with a missing storage class, as
 well as the original container-failure scenarios. Event-based scenarios wait

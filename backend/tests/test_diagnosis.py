@@ -173,5 +173,19 @@ class SelectorEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Service/gateway requires tier=public; Pod/edge has tier=internal", evidence)
         self.assertIn("Service/gateway requires track=stable; Pod/edge lacks label track", evidence)
         self.assertNotIn("Pod/other", evidence)
+        steps = [step async for step in investigate_target("Compare Service/gateway with Pod/edge in namespace dev")]
+        self.assertEqual(
+            steps[-1]["selector_comparisons"],
+            [
+                {
+                    "service": "gateway",
+                    "pod": "edge",
+                    "key": "tier",
+                    "service_value": "public",
+                    "pod_value": "internal",
+                },
+                {"service": "gateway", "pod": "edge", "key": "track", "service_value": "stable", "pod_value": None},
+            ],
+        )
         service.return_value["pods"][1]["labels"] = {"tier": "public", "track": "stable"}
         self.assertNotIn("Service/gateway requires", await investigate())

@@ -10,7 +10,7 @@ import httpx
 from kubernetes.client.exceptions import ApiException
 
 from app.core.config import settings
-from app.core.diagnosis import resource_findings, selector_findings, storage_findings
+from app.core.diagnosis import SelectorComparison, resource_findings, selector_findings, storage_findings
 from app.core.kubernetes import (
     get_apps_client,
     get_custom_objects_client,
@@ -461,6 +461,7 @@ async def investigate_target(
                 pods_to_inspect.append(pod_name)
 
     # Compare only explicit or deployment-owned targets, never arbitrary namespace neighbors.
+    selector_comparisons: list[SelectorComparison] = []
     for service_name, service_data in services.items():
         service_data["findings"] = [
             finding
@@ -468,6 +469,7 @@ async def investigate_target(
             if pod["name"] in pods_to_inspect
             for finding in selector_findings(service_name, service_data["selector"], pod["name"], pod["labels"])
         ]
+        selector_comparisons.extend(finding["selector_comparison"] for finding in service_data["findings"])
         evidence_parts.append(f"Service Status ({service_name}):\n{json.dumps(service_data, indent=2)}")
 
     for pod_name in pods_to_inspect:
@@ -485,6 +487,7 @@ async def investigate_target(
     yield {
         "type": "evidence_assembled",
         "evidence": evidence_text,
+        "selector_comparisons": selector_comparisons,
     }
 
 

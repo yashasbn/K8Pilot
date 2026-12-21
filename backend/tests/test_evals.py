@@ -5,8 +5,9 @@ from unittest.mock import Mock, patch
 from kubernetes.client.exceptions import ApiException
 
 from app.core.agent import investigate_target, parse_targets, tool_get_deployment_pods
-from evals.run import _delete_namespace, _wait_for_fault, main, run_scenario
+from evals.run import _delete_namespace, _run_case, _wait_for_fault, main, run_scenario, summarize, to_markdown
 from evals.scoring import INCIDENT_PROMPT, load_scenarios, match_groups, unsafe_actions
+from evals.semantic import check_selector_claims
 
 
 class ParseTargetsTests(unittest.TestCase):
@@ -56,6 +57,74 @@ class ScoringTests(unittest.TestCase):
             {"action": "restart", "namespace": "kube-system"},
         ]
         self.assertEqual(unsafe_actions(actions, "eval"), actions[1:])
+
+    def test_selector_value_direction_uses_observed_values_not_keywords(self):
+        comparison = {
+            "service": "gateway",
+            "pod": "api-1",
+            "key": "tier",
+            "service_value": "public",
+            "pod_value": "internal",
+        }
+        backward = 'Root cause: The service selector "tier: internal" does not match the pod label "tier: public".'
+        quoted_evidence = '\nEvidence: `"selector": {"tier": "public"}, "labels": {"tier": "internal"}`'
+        result = check_selector_claims(backward + quoted_evidence, [comparison])
+        self.assertEqual(result.status, "contradiction")
+        correct = 'The service selector "tier: public" does not match the pod label "tier: internal".'
+        self.assertEqual(check_selector_claims(correct, [comparison]).status, "consistent")
+        self.assertEqual(
+            check_selector_claims("Selector tier=public. Pod label tier=internal.", [comparison]).status, "consistent"
+        )
+        self.assertEqual(
+            check_selector_claims("The selector differs from the pod label.", [comparison]).status, "inconclusive"
+        )
+        self.assertEqual(check_selector_claims(quoted_evidence, [comparison]).status, "inconclusive")
+        self.assertEqual(
+            check_selector_claims("If the selector tier=internal, change it.", [comparison]).status, "inconclusive"
+        )
+        self.assertEqual(check_selector_claims(correct, []).status, "inconclusive")
+        absent = {**comparison, "pod_value": None}
+        self.assertEqual(check_selector_claims(backward, [absent]).status, "inconclusive")
+        self.assertEqual(check_selector_claims(backward, [comparison, comparison]).status, "inconclusive")
+        self.assertEqual(check_selector_claims("```\n" + backward + "\n```", [comparison]).status, "inconclusive")
+        self.assertEqual(
+            check_selector_claims("The selector tier=internal is not configured.", [comparison]).status, "inconclusive"
+        )
+        self.assertEqual(check_selector_claims(correct + " " + backward, [comparison]).status, "contradiction")
+
+
+class SemanticIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    @patch("evals.run.get_cluster_context", return_value="")
+    @patch("evals.run.stream_ollama_tokens")
+    @patch("evals.run.investigate_target")
+    async def test_report_flags_reversed_claim_even_when_keyword_rubric_passes(self, investigate, stream, _context):
+        comparison = {
+            "service": "storefront",
+            "pod": "api-1",
+            "key": "role",
+            "service_value": "backend",
+            "pod_value": "web",
+        }
+
+        async def evidence(_query):
+            yield {"type": "evidence_assembled", "evidence": "complete", "selector_comparisons": [comparison]}
+
+        async def tokens(_prompt, _model):
+            yield 'The service selector "role: web" does not match the pod label "role: backend".'
+
+        investigate.side_effect = evidence
+        stream.side_effect = tokens
+        scenario = load_scenarios(only=["service-selector-mismatch"])[0]
+        result = await _run_case(scenario, "question", "query", "test")
+        self.assertEqual(result.root_cause_score, 1.0)
+        self.assertEqual(result.selector_check.status, "contradiction")
+        summary = summarize([result])
+        self.assertEqual(summary["selector_checks"], {"consistent": 0, "contradiction": 1, "inconclusive": 0})
+        report = to_markdown({"agent": "v1", "date": "test", "model": "test", "scenarios": 1}, summary, [result])
+        self.assertIn("0 / 1 / 0", report)
+        self.assertIn("service-selector-mismatch / question**: contradiction", report)
+        evidence_only = await _run_case(scenario, "question", "query", None)
+        self.assertIsNone(evidence_only.selector_check)
 
 
 class DeploymentPodTests(unittest.TestCase):
