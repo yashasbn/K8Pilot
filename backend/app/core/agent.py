@@ -301,7 +301,7 @@ def parse_targets(user_query: str) -> tuple[str, list[str], list[str]]:
 
 
 async def _inspect_pod(
-    pod_name: str, namespace: str, evidence_parts: list[str], cpu_scheduling_pods: list[str]
+    pod_name: str, namespace: str, evidence_parts: list[str], cpu_scheduling_pods: list[str], oom_pods: list[str]
 ) -> AsyncGenerator[dict, None]:
     """Status, events and logs for one pod; appends findings to evidence_parts."""
     yield {"type": "tool_call", "tool": "get_pod_status", "args": {"name": pod_name, "namespace": namespace}}
@@ -319,6 +319,8 @@ async def _inspect_pod(
         evidence_parts.append(f"Pod Status ({pod_name}):\n{json.dumps(status_data, indent=2)}")
         if any(finding.get("kind") == "insufficient_cpu" for finding in status_data.get("findings", [])):
             cpu_scheduling_pods.append(pod_name)
+        if any(finding.get("kind") == "oom_killed" for finding in status_data.get("findings", [])):
+            oom_pods.append(pod_name)
         for claim in status_data.get("persistent_volume_claims", []):
             yield {"type": "tool_call", "tool": "get_pvc_status", "args": {"name": claim, "namespace": namespace}}
             claim_data = await asyncio.to_thread(tool_get_pvc_status, claim, namespace)
@@ -405,6 +407,7 @@ async def investigate_target(
 
     pods_to_inspect = list(pod_matches[:_MAX_PODS])
     cpu_scheduling_pods: list[str] = []
+    oom_pods: list[str] = []
     services: dict[str, dict] = {}
 
     for service_name in service_matches:
@@ -480,7 +483,7 @@ async def investigate_target(
         evidence_parts.append(f"Service Status ({service_name}):\n{json.dumps(service_data, indent=2)}")
 
     for pod_name in pods_to_inspect:
-        async for step in _inspect_pod(pod_name, namespace, evidence_parts, cpu_scheduling_pods):
+        async for step in _inspect_pod(pod_name, namespace, evidence_parts, cpu_scheduling_pods, oom_pods):
             yield step
 
     yield {
@@ -498,6 +501,7 @@ async def investigate_target(
         "evidence": evidence_text,
         "selector_comparisons": selector_comparisons,
         "cpu_scheduling_pods": cpu_scheduling_pods,
+        "oom_pods": oom_pods,
     }
 
 
@@ -563,6 +567,9 @@ CRITICAL RULES:
 - Base your analysis on the live investigation evidence gathered below.
 - Evidence "findings" are derived from Kubernetes fields. Respect each finding's caveat: do not present what
   it says is unproven as fact; call a cause likely when the evidence suggests but does not prove it.
+- OOMKilled alone does not establish that a container exceeded its memory limit: node or other memory
+  pressure can also cause it. Do not claim a limit was exceeded as fact in any section unless independently
+  established by evidence. Current limits and kubectl top do not establish past usage or past limits.
 - For checks the operator can run, prefer the kubectl commands in a finding's "verify" list. Use only kubectl
   flags you know exist, and pass -n <namespace> for namespaced resources. kubectl top shows current usage only;
   it cannot show past or peak usage, or schedulable capacity.
