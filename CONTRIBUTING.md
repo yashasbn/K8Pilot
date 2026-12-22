@@ -83,6 +83,14 @@ useful alongside scheduling evidence, but do not establish available requested
 capacity. A missing match is not a pass and alternative commands are not
 analyzed. This signal also leaves the keyword scores and exit status unchanged.
 
+LLM scorecards also flag explicit references to a namespace other than the
+scenario namespace for review, including quoted namespace names and namespace
+flags on `kubectl` commands. A reference can be appropriate, and absence of a
+match does not validate the advice: unquoted prose names other than `default`,
+implicit command contexts, variables, and other phrasings are not checked. This
+pattern-based check can also flag quoted examples or negated advice; it does
+not change keyword scores or CI exit status.
+
 The library includes failed readiness probes, unschedulable CPU requests, a
 service selector mismatch, and a pending PVC with a missing storage class, as
 well as the original container-failure scenarios. Event-based scenarios wait

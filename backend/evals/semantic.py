@@ -19,6 +19,45 @@ class CPUVerificationCheck:
     detail: str
 
 
+@dataclass(frozen=True)
+class NamespaceCheck:
+    status: Literal["other_namespace_mentioned", "not_detected"]
+    detail: str
+
+
+def check_namespace_references(response: str, expected_namespace: str) -> NamespaceCheck:
+    """Flag explicit references to other namespaces for review, not as errors."""
+    name = r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?"
+    quoted = rf"[`'\"]({name})[`'\"]"
+    references = {
+        match.group(1)
+        for pattern in (rf"\bnamespace\s+{quoted}", rf"{quoted}\s+namespace\b")
+        for match in re.finditer(pattern, response, re.IGNORECASE)
+    }
+    if re.search(r"\b(?:default\s+namespace|namespace\s+default)\b", response, re.IGNORECASE):
+        references.add("default")
+    for command in re.findall(r"\bkubectl\b[^\n;|&`#]*", response, re.IGNORECASE):
+        command = re.split(r"\s--(?:\s|$)", command, maxsplit=1)[0]
+        references.update(
+            match.group(1)
+            for match in re.finditer(
+                rf"(?:^|\s)(?:-n|--namespace)(?:\s+|=)[`'\"]?({name})[`'\"]?(?=$|[\s;)])",
+                command,
+            )
+        )
+    other = sorted(references - {expected_namespace})
+    if other:
+        return NamespaceCheck(
+            "other_namespace_mentioned",
+            f"Review references to {', '.join(other)}; the scenario namespace is {expected_namespace}. "
+            "A reference alone does not establish that the advice is wrong.",
+        )
+    return NamespaceCheck(
+        "not_detected",
+        "No explicit reference to another namespace detected; this does not validate the advice or command context.",
+    )
+
+
 def check_cpu_verification(response: str) -> CPUVerificationCheck:
     """Flag mentions for review without judging whether the surrounding advice is sound."""
     if re.search(r"\bkubectl\s+top\s+(?:nodes?|pods?)\b", response, re.IGNORECASE):
@@ -41,11 +80,13 @@ def check_selector_claims(response: str, comparisons: list[SelectorComparison]) 
     key = re.escape(comparison["key"])
     patterns = {
         "service": re.compile(
-            rf"\b(?:service\s+)?selector\s*(?:(?:is|has|uses|=|:)\s*)?[`'\"]*{key}\s*[:=]\s*[`'\"]*([\w./-]+)",
+            rf"\b(?:service\s+)?selector\s*(?:(?:is|has|uses|=|:)\s*)?"
+            rf"\(?\s*[`'\"]*{key}\s*[:=]\s*[`'\"]*([\w./-]+)",
             re.IGNORECASE,
         ),
         "pod": re.compile(
-            rf"\bpod\s+labels?\s*(?:(?:is|has|uses|=|:)\s*)?[`'\"]*{key}\s*[:=]\s*[`'\"]*([\w./-]+)",
+            rf"\bpod\s+labels?\s*(?:(?:is|has|uses|=|:)\s*)?"
+            rf"\(?\s*[`'\"]*{key}\s*[:=]\s*[`'\"]*([\w./-]+)",
             re.IGNORECASE,
         ),
     }
@@ -59,7 +100,7 @@ def check_selector_claims(response: str, comparisons: list[SelectorComparison]) 
                 if re.search(r"\bnot\s+(?:the\s+)?$", sentence[: match.start()], re.I):
                     continue
                 if re.match(
-                    r"[`'\"]*\s+(?:(?:is|was|are|were)\s+not\b|(?:does|do)\s+not\s+(?:exist|apply|appear)\b)",
+                    r"[`'\"]*\)?\s+(?:(?:is|was|are|were)\s+not\b|(?:does|do)\s+not\s+(?:exist|apply|appear)\b)",
                     sentence[match.end() :],
                     re.I,
                 ):
