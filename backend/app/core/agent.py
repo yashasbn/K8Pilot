@@ -76,7 +76,7 @@ def tool_get_pod_status(name: str, namespace: str = "default") -> dict:
             "node_name": pod.spec.node_name or "unassigned",
             "containers": containers,
             "conditions": conditions,
-            "findings": resource_findings(pod),
+            "findings": resource_findings(pod, name, namespace),
             "persistent_volume_claims": [
                 volume.persistent_volume_claim.claim_name
                 for volume in pod.spec.volumes or []
@@ -202,7 +202,7 @@ def tool_get_pvc_status(name: str, namespace: str = "default") -> dict:
             "storage_class": claim.spec.storage_class_name,
             "volume_name": claim.spec.volume_name,
             "warning_events": [{"reason": e.reason, "message": e.message} for e in events.items],
-            "findings": storage_findings(claim, events.items),
+            "findings": storage_findings(claim, events.items, namespace),
         }
     except ApiException as e:
         return {"error": f"Could not inspect persistent volume claim '{name}': {e.reason}"}
@@ -472,7 +472,9 @@ async def investigate_target(
             finding
             for pod in service_data.get("pods", [])
             if pod["name"] in pods_to_inspect
-            for finding in selector_findings(service_name, service_data["selector"], pod["name"], pod["labels"])
+            for finding in selector_findings(
+                service_name, service_data["selector"], pod["name"], pod["labels"], namespace
+            )
         ]
         selector_comparisons.extend(finding["selector_comparison"] for finding in service_data["findings"])
         evidence_parts.append(f"Service Status ({service_name}):\n{json.dumps(service_data, indent=2)}")
@@ -559,6 +561,11 @@ YOUR CAPABILITIES:
 
 CRITICAL RULES:
 - Base your analysis on the live investigation evidence gathered below.
+- Evidence "findings" are derived from Kubernetes fields. Respect each finding's caveat: do not present what
+  it says is unproven as fact; call a cause likely when the evidence suggests but does not prove it.
+- For checks the operator can run, prefer the kubectl commands in a finding's "verify" list. Use only kubectl
+  flags you know exist, and pass -n <namespace> for namespaced resources. kubectl top shows current usage only;
+  it cannot show past or peak usage, or schedulable capacity.
 - NEVER output fake or placeholder action blocks in conversational prose.
 - If no action is needed (e.g. benign deprecation warnings), recommend no action.
 
