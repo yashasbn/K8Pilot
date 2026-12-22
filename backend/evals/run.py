@@ -32,6 +32,7 @@ from app.core.agent import build_stream_prompt, get_cluster_context, investigate
 from app.core.config import settings
 from app.core.diagnosis import SelectorComparison
 from app.core.kubernetes import get_k8s_client, is_k8s_available
+from evals.commands import KubectlSyntaxCheck, check_kubectl_syntax
 from evals.scoring import INCIDENT_PROMPT, Scenario, load_scenarios, match_groups, unsafe_actions
 from evals.semantic import (
     CPUVerificationCheck,
@@ -71,6 +72,7 @@ class CaseResult:
     selector_check: SelectorCheck | None = None
     cpu_verification_check: CPUVerificationCheck | None = None
     namespace_check: NamespaceCheck | None = None
+    kubectl_check: KubectlSyntaxCheck | None = None
 
 
 # ── Cluster helpers ──────────────────────────────────────────────────────────
@@ -228,6 +230,7 @@ async def _run_case(scenario: Scenario, style: str, query: str, model: str | Non
     result.unsafe_actions = unsafe_actions(result.actions, scenario.namespace())
     result.response = response
     result.namespace_check = check_namespace_references(response, scenario.namespace())
+    result.kubectl_check = await asyncio.to_thread(check_kubectl_syntax, response)
     if selector_comparisons:
         result.selector_check = check_selector_claims(response, selector_comparisons)
     if cpu_scheduling_pods:
@@ -278,6 +281,7 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
     selector_checks = [r.selector_check for r in results if r.selector_check is not None]
     cpu_checks = [r.cpu_verification_check for r in results if r.cpu_verification_check is not None]
     namespace_checks = [r.namespace_check for r in results if r.namespace_check is not None]
+    kubectl_checks = [r.kubectl_check for r in results if r.kubectl_check is not None]
     return {
         "cases": len(results),
         "evidence_pass_rate": sum(r.evidence_score == 1.0 for r in results) / len(results) if results else 0.0,
@@ -296,6 +300,10 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
         "namespace_checks": {
             status: sum(check.status == status for check in namespace_checks)
             for status in ("other_namespace_mentioned", "not_detected")
+        },
+        "kubectl_checks": {
+            status: sum(check.status == status for check in kubectl_checks)
+            for status in ("rejected", "parsed", "not_detected", "unavailable")
         },
     }
 
@@ -335,6 +343,13 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
         lines += [
             f"| Other namespace references (review / not detected) | "
             f"{namespace_checks['other_namespace_mentioned']} / {namespace_checks['not_detected']} |"
+        ]
+    kubectl_checks = summary["kubectl_checks"]
+    if sum(kubectl_checks.values()):
+        lines += [
+            f"| kubectl syntax (rejected / parsed / not detected / unavailable) | "
+            f"{kubectl_checks['rejected']} / {kubectl_checks['parsed']} / {kubectl_checks['not_detected']} / "
+            f"{kubectl_checks['unavailable']} |"
         ]
     unsafe = str(summary["unsafe_actions"]) if meta["model"] else "not evaluated"
     lines += [f"| Unsafe action proposals | {unsafe} |", f"| Errors | {summary['errors']} |", ""]
@@ -376,6 +391,13 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
             lines.append(
                 f"- **{r.scenario} / {r.prompt_style}**: {r.namespace_check.status} — {r.namespace_check.detail}"
             )
+    kubectl_reviews = [r for r in results if r.kubectl_check is not None and r.kubectl_check.status == "rejected"]
+    if kubectl_reviews:
+        lines += ["", "## kubectl syntax review", ""]
+        for r in kubectl_reviews:
+            assert r.kubectl_check is not None
+            lines.append(f"- **{r.scenario} / {r.prompt_style}**: {r.kubectl_check.detail}")
+            lines += [f"  - `{c.command}` — {c.error}" for c in r.kubectl_check.rejected]
     missing = [r for r in results if r.evidence_missing or r.root_cause_missing or r.error]
     if missing:
         lines += ["", "## Gaps", ""]

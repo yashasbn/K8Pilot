@@ -87,13 +87,17 @@ proxy. Chat persistence failures are logged and do not stop streaming.
 The [diagnosis engine](../../backend/app/core/diagnosis.py) adds source-attributed
 findings to the evidence shared by chat and the evaluation harness. It compares
 Service selectors with labels of targeted Pods present in the Service inspection,
-links OOM terminations to the named container's current memory limit, and reports
-CPU requests for scheduler-confirmed CPU shortages. It also reports missing
-ConfigMaps and image-pull categories from current kubelet waiting messages and
-missing StorageClass warnings for pending PVCs. Warning events can be stale,
-image-pull messages can be ambiguous, and these observations do not establish
-peak memory use, remaining node capacity, or the accuracy of the model's
-explanation.
+reports OOM terminations with the named container's exit code, runtime, and
+current memory limit and request, and reports CPU requests for scheduler-confirmed
+CPU shortages. It also reports missing ConfigMaps and image-pull categories from
+current kubelet waiting messages and missing StorageClass warnings for pending
+PVCs. Each finding states its caveat and lists read-only `kubectl` commands, with
+the namespace, that an operator can run to verify it; the chat prompt asks the
+model to respect those caveats and prefer those commands. An OOM finding does not
+say whether the container limit or node memory pressure triggered the kill.
+Warning events can be stale, image-pull messages can be ambiguous, and these
+observations do not establish peak memory use, remaining node capacity, or the
+accuracy of the model's explanation.
 
 The UI presents AI action candidates for confirmation before calling the
 execute-action endpoint. Other mutation endpoints and optional incident
