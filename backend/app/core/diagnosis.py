@@ -29,7 +29,7 @@ class Finding(TypedDict):
     caveat: NotRequired[str]
     verify: NotRequired[list[str]]
     selector_comparison: NotRequired[SelectorComparison]
-    kind: NotRequired[Literal["insufficient_cpu"]]
+    kind: NotRequired[Literal["insufficient_cpu", "oom_killed"]]
 
 
 def _kubectl(*args: str) -> str:
@@ -97,19 +97,13 @@ def _oom_finding(
     limit = ((resources.limits if resources else None) or {}).get("memory")
     request = ((resources.requests if resources else None) or {}).get("memory")
     runtime = _runtime(terminated)
-    if limit:
-        caveat = (
-            "OOMKilled means the kernel OOM killer stopped a process in this container. A container that "
-            "reaches its memory limit and cannot reclaim memory is OOM-killed, but node memory exhaustion "
-            "reports the same reason."
-        )
-    else:
-        caveat = (
-            "OOMKilled means the kernel OOM killer stopped a process in this container. No container memory "
-            "limit is set, so the kill was triggered by memory pressure at the Pod or node level."
-        )
+    caveat = (
+        "OOMKilled does not establish whether the container memory limit or broader memory pressure caused "
+        "the kill. The current memory limit may differ from the limit at the time of a previous termination."
+    )
     logs = ["logs", pod, "-n", namespace, "-c", status.name]
     return {
+        "kind": "oom_killed",
         "source": (
             f"status.{statuses_field}.{field}.terminated (reason, exitCode, startedAt, finishedAt) "
             f"and spec.{group}.resources.memory"

@@ -99,6 +99,11 @@ Warning events can be stale, image-pull messages can be ambiguous, and these
 observations do not establish peak memory use, remaining node capacity, or the
 accuracy of the model's explanation.
 
+For an observed OOM termination, streaming chat displays and saves an evidence
+note before the model response: OOMKilled alone does not establish which memory
+limit or pressure caused the kill. The model can still make unsupported claims;
+the note is not a validation of its response.
+
 The UI presents AI action candidates for confirmation before calling the
 execute-action endpoint. Other mutation endpoints and optional incident
 auto-healing also exist; there is not yet a single enforced approval, policy,

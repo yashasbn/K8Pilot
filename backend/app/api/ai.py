@@ -830,9 +830,11 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
 
         # 2. Run Autonomous ReAct Investigation
         evidence_text = ""
+        oom_pods: list[str] = []
         async for step in investigate_target(req.context):
             if step["type"] == "evidence_assembled":
                 evidence_text = step.get("evidence", "")
+                oom_pods = step.get("oom_pods", [])
             else:
                 yield f"event: step\ndata: {json.dumps(step)}\n\n"
 
@@ -842,6 +844,14 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
 
         # 4. Stream tokens from LLM
         full_response = []
+        if oom_pods:
+            notice = (
+                "**Evidence note:** OOMKilled was observed, but it does not by itself prove the container "
+                "exceeded its memory limit. Broader memory pressure is also possible; current limits and "
+                "current usage do not establish what happened at the time of the kill.\n\n"
+            )
+            full_response.append(notice)
+            yield f"event: token\ndata: {json.dumps({'text': notice})}\n\n"
         try:
             if is_gemini:
                 async for chunk in stream_gemini_tokens(full_prompt, use_model, gemini_api_key):

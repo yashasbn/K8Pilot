@@ -1,12 +1,18 @@
+import json
 import shutil
 import unittest
 from datetime import UTC, datetime, timedelta
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 from kubernetes import client
+from pydantic import SecretStr
 
+from app.api.ai import AnalyzeRequest, stream_chat
 from app.core.agent import investigate_target, tool_get_pod_status, tool_get_pvc_status
 from app.core.diagnosis import resource_findings, selector_findings, storage_findings
+from app.main import app
 from evals.commands import check_kubectl_syntax
 
 
@@ -52,7 +58,9 @@ class ResourceEvidenceTests(unittest.TestCase):
             "Container jobs: previous termination OOMKilled (exit code 137, after running 42s); "
             "current memory limit 96Mi, request 64Mi.",
         )
-        self.assertIn("node memory exhaustion reports the same reason", finding["caveat"])
+        self.assertEqual(finding["kind"], "oom_killed")
+        self.assertIn("does not establish whether", finding["caveat"])
+        self.assertIn("may differ from the limit", finding["caveat"])
         self.assertIn("kubectl top shows only current usage", finding["caveat"])
         self.assertEqual(
             finding["verify"],
@@ -70,8 +78,8 @@ class ResourceEvidenceTests(unittest.TestCase):
             "Container jobs: current termination OOMKilled (exit code 137); current memory limit not set, "
             "request not set.",
         )
-        self.assertIn("Pod or node level", finding["caveat"])
-        self.assertNotIn("node memory exhaustion", finding["caveat"])
+        self.assertIn("broader memory pressure", finding["caveat"])
+        self.assertIn("may differ from the limit", finding["caveat"])
         self.assertEqual(finding["verify"][1], "kubectl logs batch -n default -c jobs")
 
     def test_unscheduled_pod_has_requests_even_without_container_statuses(self, get_client, _available):
@@ -292,3 +300,111 @@ class SelectorEvidenceTests(unittest.IsolatedAsyncioTestCase):
         status.return_value["findings"] = []
         steps = [step async for step in investigate_target("Pod/batch in namespace dev")]
         self.assertEqual(steps[-1]["cpu_scheduling_pods"], [])
+
+    @patch("app.core.agent.tool_get_pod_logs", return_value="")
+    @patch("app.core.agent.tool_get_pod_events", return_value=[])
+    @patch("app.core.agent.tool_get_pod_status")
+    async def test_oom_metadata_requires_an_observed_finding(self, status, _events, _logs):
+        status.return_value = {"phase": "Running", "findings": [{"kind": "oom_killed"}]}
+        steps = [step async for step in investigate_target("Pod/batch in namespace dev")]
+        self.assertEqual(steps[-1]["oom_pods"], ["batch"])
+        status.return_value["findings"] = []
+        steps = [step async for step in investigate_target("Pod/batch in namespace dev")]
+        self.assertEqual(steps[-1]["oom_pods"], [])
+
+
+class OOMStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_oom_note_streams_before_model_and_is_saved_only_for_observed_oom(self):
+        async def tokens(_prompt, _model):
+            yield "The container exceeded its memory limit."
+
+        for oom_pods in (["batch"], []):
+            with self.subTest(oom_pods=oom_pods):
+
+                async def evidence(_query, observed_pods=oom_pods):
+                    yield {"type": "evidence_assembled", "evidence": "evidence", "oom_pods": observed_pods}
+
+                db = AsyncMock()
+                db.add = MagicMock()
+                result = MagicMock()
+                result.scalar_one_or_none.return_value = SimpleNamespace(id="session", messages=[], updated_at=None)
+                db.execute.return_value = result
+                session = MagicMock()
+                session.__aenter__ = AsyncMock(return_value=db)
+                session.__aexit__ = AsyncMock(return_value=False)
+                with (
+                    patch("app.api.ai.AsyncSessionLocal", return_value=session),
+                    patch("app.api.ai.investigate_target", side_effect=evidence),
+                    patch("app.api.ai._get_cluster_context", return_value=""),
+                    patch("app.api.ai.stream_ollama_tokens", side_effect=tokens),
+                ):
+                    response = await stream_chat(AnalyzeRequest(context="Pod/batch", session_id="session"))
+                    events = [event async for event in response.body_iterator]
+
+                token_events = [e for e in events if e.startswith("event: token")]
+                text = "".join(json.loads(e.split("data: ", 1)[1])["text"] for e in token_events)
+                self.assertEqual("**Evidence note:**" in text, bool(oom_pods))
+                if oom_pods:
+                    self.assertTrue(text.startswith("**Evidence note:**"))
+                    self.assertIn("does not by itself prove", text)
+                self.assertTrue(text.endswith("The container exceeded its memory limit."))
+                self.assertEqual(db.add.call_args_list[-1].args[0].content, text)
+
+    async def test_http_stream_uses_actual_pod_finding(self):
+        pod = client.V1Pod(
+            spec=client.V1PodSpec(containers=[client.V1Container(name="worker")]),
+            status=client.V1PodStatus(
+                phase="Running",
+                container_statuses=[
+                    client.V1ContainerStatus(
+                        name="worker",
+                        image="worker",
+                        image_id="worker",
+                        ready=False,
+                        restart_count=1,
+                        state=client.V1ContainerState(
+                            waiting=client.V1ContainerStateWaiting(reason="CrashLoopBackOff")
+                        ),
+                        last_state=client.V1ContainerState(
+                            terminated=client.V1ContainerStateTerminated(exit_code=137, reason="OOMKilled")
+                        ),
+                    )
+                ],
+            ),
+        )
+        db = AsyncMock()
+        db.add = MagicMock()
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = SimpleNamespace(id="session", messages=[], updated_at=None)
+        db.execute.return_value = result
+        session = MagicMock()
+        session.__aenter__ = AsyncMock(return_value=db)
+        session.__aexit__ = AsyncMock(return_value=False)
+        prompts = []
+
+        async def tokens(prompt, _model):
+            prompts.append(prompt)
+            yield "Investigate the cause."
+
+        with (
+            patch("app.main.settings", k8pilot_api_token=SecretStr("")),
+            patch("app.api.ai.AsyncSessionLocal", return_value=session),
+            patch("app.api.ai._get_cluster_context", return_value=""),
+            patch("app.api.ai.stream_ollama_tokens", side_effect=tokens),
+            patch("app.core.agent.is_k8s_available", return_value=True),
+            patch("app.core.agent.get_k8s_client") as k8s,
+            patch("app.core.agent.tool_get_pod_events", return_value=[]),
+            patch("app.core.agent.tool_get_pod_logs", return_value=""),
+        ):
+            k8s.return_value.read_namespaced_pod.return_value = pod
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as http:
+                response = await http.post(
+                    "/api/ai/stream", json={"context": "Pod/batch in namespace dev", "session_id": "session"}
+                )
+        self.assertEqual(response.status_code, 200)
+        events = response.text.split("\n\n")
+        tokens_sent = [json.loads(e.split("data: ", 1)[1])["text"] for e in events if e.startswith("event: token\n")]
+        self.assertIn("does not by itself prove", tokens_sent[0])
+        self.assertEqual(tokens_sent[-1], "Investigate the cause.")
+        self.assertIn('"kind": "oom_killed"', prompts[0])
+        self.assertEqual(db.add.call_args_list[-1].args[0].content, "".join(tokens_sent))
