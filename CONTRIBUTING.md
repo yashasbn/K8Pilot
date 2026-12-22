@@ -91,6 +91,16 @@ implicit command contexts, variables, and other phrasings are not checked. This
 pattern-based check can also flag quoted examples or negated advice; it does
 not change keyword scores or CI exit status.
 
+LLM scorecards also pass each `kubectl` command in code formatting (fenced
+blocks and inline code) to the local `kubectl` with `--help`, an empty
+kubeconfig, and no `PATH`, and report rejected subcommands and flags, such as
+`kubectl top pod --since`, for review. The parser never contacts a cluster;
+arguments after `--` and shell operators such as `|` are not passed to it.
+Accepted commands may still use wrong resource types, names, or namespaces, or
+be poor advice; commands in prose are not checked. Results depend on the
+installed `kubectl` version, are reported as unavailable without `kubectl`, and
+do not change keyword scores or CI exit status.
+
 The library includes failed readiness probes, unschedulable CPU requests, a
 service selector mismatch, and a pending PVC with a missing storage class, as
 well as the original container-failure scenarios. Event-based scenarios wait

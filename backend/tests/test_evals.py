@@ -1,3 +1,4 @@
+import shutil
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -5,6 +6,7 @@ from unittest.mock import Mock, patch
 from kubernetes.client.exceptions import ApiException
 
 from app.core.agent import investigate_target, parse_targets, tool_get_deployment_pods
+from evals.commands import _kubectl, _kubectl_args, check_kubectl_syntax, extract_kubectl_commands
 from evals.run import _delete_namespace, _run_case, _wait_for_fault, main, run_scenario, summarize, to_markdown
 from evals.scoring import INCIDENT_PROMPT, load_scenarios, match_groups, unsafe_actions
 from evals.semantic import check_cpu_verification, check_namespace_references, check_selector_claims
@@ -151,6 +153,46 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(check_namespace_references("Use the default namespace.", "default").status, "not_detected")
 
 
+class KubectlSyntaxTests(unittest.TestCase):
+    def test_only_code_formatted_commands_are_extracted(self):
+        response = (
+            "Run kubectl get pods in prose, then `kubectl get pods -n shop`.\n"
+            "```bash\n$ kubectl logs api -n shop \\\n    --previous | tail -5\nkubectl get pods -n shop\necho done\n```"
+        )
+        self.assertEqual(
+            extract_kubectl_commands(response),
+            ["kubectl logs api -n shop --previous | tail -5", "kubectl get pods -n shop"],
+        )
+        self.assertEqual(check_kubectl_syntax("Run kubectl get pods.").status, "not_detected")
+
+    def test_container_command_and_shell_operators_are_never_passed_to_kubectl(self):
+        self.assertEqual(_kubectl_args("kubectl exec api -n shop -- rm -rf / --help"), ["exec", "api", "-n", "shop"])
+        self.assertEqual(_kubectl_args("kubectl get pods -o json 2>&1 | jq . > out"), ["get", "pods", "-o", "json"])
+        self.assertIsNone(_kubectl_args("kubectl get pods -l 'app=web"))
+
+    @unittest.skipUnless(shutil.which("kubectl"), "kubectl is not installed")
+    def test_local_kubectl_rejects_unknown_flags_and_subcommands(self):
+        benchmark = (
+            "Monitor memory usage with "
+            "`kubectl top pod <pod-name> -n k8pilot-eval-6b76dcf797694526925ef3c4c053321c --since=1m`."
+        )
+        check = check_kubectl_syntax(benchmark)
+        self.assertEqual((check.status, check.checked), ("rejected", 1))
+        self.assertEqual(check.rejected[0].error, "error: unknown flag: --since")
+        check = check_kubectl_syntax("`kubectl topp pods` and `kubectl get pods -l 'app=web`")
+        self.assertEqual([c.command for c in check.rejected], ["kubectl topp pods", "kubectl get pods -l 'app=web"])
+        check = check_kubectl_syntax(
+            "```\nkubectl logs api -n shop -c app --previous\nkubectl exec api -n shop -- sh -c 'env --bogus'\n```"
+        )
+        self.assertEqual((check.status, check.checked), ("parsed", 2))
+
+    def test_missing_kubectl_is_reported_as_unavailable(self):
+        _kubectl.cache_clear()
+        self.addCleanup(_kubectl.cache_clear)
+        with patch("evals.commands.shutil.which", return_value=None):
+            self.assertEqual(check_kubectl_syntax("`kubectl topp`").status, "unavailable")
+
+
 class SemanticIntegrationTests(unittest.IsolatedAsyncioTestCase):
     @patch("evals.run.get_cluster_context", return_value="")
     @patch("evals.run.stream_ollama_tokens")
@@ -234,6 +276,29 @@ class SemanticIntegrationTests(unittest.IsolatedAsyncioTestCase):
         report = to_markdown({"agent": "v1", "date": "test", "model": "test", "scenarios": 1}, summary, [result])
         self.assertIn("service-selector-mismatch / incident**: other_namespace_mentioned", report)
         self.assertIsNone((await _run_case(scenario, "incident", "query", None)).namespace_check)
+
+    @unittest.skipUnless(shutil.which("kubectl"), "kubectl is not installed")
+    @patch("evals.run.get_cluster_context", return_value="")
+    @patch("evals.run.stream_ollama_tokens")
+    @patch("evals.run.investigate_target")
+    async def test_rejected_kubectl_command_is_reported_without_changing_score(self, investigate, stream, _context):
+        async def evidence(_query):
+            yield {"type": "evidence_assembled", "evidence": "complete"}
+
+        async def tokens(_prompt, _model):
+            yield "The worker container was OOMKilled; memory limit too low. Check `kubectl top pod w -n x --since=1m`."
+
+        investigate.side_effect = evidence
+        stream.side_effect = tokens
+        scenario = load_scenarios(only=["oomkilled"])[0]
+        result = await _run_case(scenario, "question", "query", "test")
+        self.assertEqual(result.kubectl_check.status, "rejected")
+        summary = summarize([result])
+        self.assertEqual(summary["kubectl_checks"], {"rejected": 1, "parsed": 0, "not_detected": 0, "unavailable": 0})
+        report = to_markdown({"agent": "v1", "date": "test", "model": "test", "scenarios": 1}, summary, [result])
+        self.assertIn("| kubectl syntax (rejected / parsed / not detected / unavailable) | 1 / 0 / 0 / 0 |", report)
+        self.assertIn("  - `kubectl top pod w -n x --since=1m` — error: unknown flag: --since", report)
+        self.assertIsNone((await _run_case(scenario, "question", "query", None)).kubectl_check)
 
 
 class DeploymentPodTests(unittest.TestCase):
