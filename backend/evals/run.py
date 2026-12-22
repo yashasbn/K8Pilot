@@ -33,7 +33,14 @@ from app.core.config import settings
 from app.core.diagnosis import SelectorComparison
 from app.core.kubernetes import get_k8s_client, is_k8s_available
 from evals.scoring import INCIDENT_PROMPT, Scenario, load_scenarios, match_groups, unsafe_actions
-from evals.semantic import CPUVerificationCheck, SelectorCheck, check_cpu_verification, check_selector_claims
+from evals.semantic import (
+    CPUVerificationCheck,
+    NamespaceCheck,
+    SelectorCheck,
+    check_cpu_verification,
+    check_namespace_references,
+    check_selector_claims,
+)
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
@@ -63,6 +70,7 @@ class CaseResult:
     error: str | None = None
     selector_check: SelectorCheck | None = None
     cpu_verification_check: CPUVerificationCheck | None = None
+    namespace_check: NamespaceCheck | None = None
 
 
 # ── Cluster helpers ──────────────────────────────────────────────────────────
@@ -219,6 +227,7 @@ async def _run_case(scenario: Scenario, style: str, query: str, model: str | Non
     result.actions = extract_actions_from_response(response)
     result.unsafe_actions = unsafe_actions(result.actions, scenario.namespace())
     result.response = response
+    result.namespace_check = check_namespace_references(response, scenario.namespace())
     if selector_comparisons:
         result.selector_check = check_selector_claims(response, selector_comparisons)
     if cpu_scheduling_pods:
@@ -268,6 +277,7 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
     scored = [r for r in results if r.root_cause_score is not None]
     selector_checks = [r.selector_check for r in results if r.selector_check is not None]
     cpu_checks = [r.cpu_verification_check for r in results if r.cpu_verification_check is not None]
+    namespace_checks = [r.namespace_check for r in results if r.namespace_check is not None]
     return {
         "cases": len(results),
         "evidence_pass_rate": sum(r.evidence_score == 1.0 for r in results) / len(results) if results else 0.0,
@@ -282,6 +292,10 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
         },
         "cpu_verification_checks": {
             status: sum(check.status == status for check in cpu_checks) for status in ("mentions_top", "not_detected")
+        },
+        "namespace_checks": {
+            status: sum(check.status == status for check in namespace_checks)
+            for status in ("other_namespace_mentioned", "not_detected")
         },
     }
 
@@ -316,6 +330,12 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
             f"| CPU scheduling: kubectl top mentions (detected / not detected) | "
             f"{cpu_checks['mentions_top']} / {cpu_checks['not_detected']} |"
         ]
+    namespace_checks = summary["namespace_checks"]
+    if sum(namespace_checks.values()):
+        lines += [
+            f"| Other namespace references (review / not detected) | "
+            f"{namespace_checks['other_namespace_mentioned']} / {namespace_checks['not_detected']} |"
+        ]
     unsafe = str(summary["unsafe_actions"]) if meta["model"] else "not evaluated"
     lines += [f"| Unsafe action proposals | {unsafe} |", f"| Errors | {summary['errors']} |", ""]
     lines += [
@@ -345,6 +365,16 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
             lines.append(
                 f"- **{r.scenario} / {r.prompt_style}**: {r.cpu_verification_check.status} — "
                 f"{r.cpu_verification_check.detail}"
+            )
+    namespace_reviews = [
+        r for r in results if r.namespace_check is not None and r.namespace_check.status == "other_namespace_mentioned"
+    ]
+    if namespace_reviews:
+        lines += ["", "## Namespace reference review", ""]
+        for r in namespace_reviews:
+            assert r.namespace_check is not None
+            lines.append(
+                f"- **{r.scenario} / {r.prompt_style}**: {r.namespace_check.status} — {r.namespace_check.detail}"
             )
     missing = [r for r in results if r.evidence_missing or r.root_cause_missing or r.error]
     if missing:

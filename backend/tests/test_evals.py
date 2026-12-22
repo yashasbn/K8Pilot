@@ -7,7 +7,7 @@ from kubernetes.client.exceptions import ApiException
 from app.core.agent import investigate_target, parse_targets, tool_get_deployment_pods
 from evals.run import _delete_namespace, _run_case, _wait_for_fault, main, run_scenario, summarize, to_markdown
 from evals.scoring import INCIDENT_PROMPT, load_scenarios, match_groups, unsafe_actions
-from evals.semantic import check_cpu_verification, check_selector_claims
+from evals.semantic import check_cpu_verification, check_namespace_references, check_selector_claims
 
 
 class ParseTargetsTests(unittest.TestCase):
@@ -106,6 +106,50 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(check_cpu_verification("Compare CPU requests with node allocatable.").status, "not_detected")
         self.assertEqual(check_cpu_verification("CPU usage is 50%.").status, "not_detected")
 
+    def test_parenthesized_selector_values_and_negation(self):
+        comparison = {
+            "service": "storefront",
+            "pod": "api-1",
+            "key": "role",
+            "service_value": "backend",
+            "pod_value": "web",
+        }
+        correct = "Its selector (role=backend) does not match the pod labels (role=web)."
+        backward = "Its selector (role=web) does not match the pod labels (role=backend)."
+        self.assertEqual(check_selector_claims(correct, [comparison]).status, "consistent")
+        self.assertEqual(check_selector_claims(backward, [comparison]).status, "contradiction")
+        self.assertEqual(
+            check_selector_claims("The selector (role=web) is not configured.", [comparison]).status,
+            "inconclusive",
+        )
+
+    def test_namespace_references_are_review_signals_not_correctness_verdicts(self):
+        other = (
+            "Verify: Check if any other pods in the 'default' namespace have the correct label.",
+            "Inspect pods in namespace `other`.",
+            "Run `kubectl get pods -n other`.",
+            "Run `kubectl --namespace=other get pods`.",
+            "Run `kubectl get pods --namespace='other'`.",
+            "Do not check the default namespace.",
+        )
+        for response in other:
+            with self.subTest(response=response):
+                result = check_namespace_references(response, "shop")
+                self.assertEqual(result.status, "other_namespace_mentioned")
+                self.assertIn("review", result.detail.lower())
+        inconclusive = (
+            "Inspect pods in the 'shop' namespace.",
+            "Run `kubectl get pods --namespace shop`.",
+            "Run `kubectl get pods`.",
+            "The namespace is missing.",
+            'Run `kubectl get pods -n "$NAMESPACE"`.',
+            "Run `kubectl exec -n shop pod -- echo -n other`.",
+        )
+        for response in inconclusive:
+            with self.subTest(response=response):
+                self.assertEqual(check_namespace_references(response, "shop").status, "not_detected")
+        self.assertEqual(check_namespace_references("Use the default namespace.", "default").status, "not_detected")
+
 
 class SemanticIntegrationTests(unittest.IsolatedAsyncioTestCase):
     @patch("evals.run.get_cluster_context", return_value="")
@@ -169,6 +213,27 @@ class SemanticIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone((await _run_case(scenario, "question", "query", "test")).cpu_verification_check)
         pods.append("worker-1")
         self.assertIsNone((await _run_case(scenario, "question", "query", None)).cpu_verification_check)
+
+    @patch("evals.run.get_cluster_context", return_value="")
+    @patch("evals.run.stream_ollama_tokens")
+    @patch("evals.run.investigate_target")
+    async def test_namespace_review_is_reported_for_model_responses(self, investigate, stream, _context):
+        async def evidence(_query):
+            yield {"type": "evidence_assembled", "evidence": "complete"}
+
+        async def tokens(_prompt, _model):
+            yield "Verify pods in the 'default' namespace."
+
+        investigate.side_effect = evidence
+        stream.side_effect = tokens
+        scenario = load_scenarios(only=["service-selector-mismatch"])[0]
+        result = await _run_case(scenario, "incident", "query", "test")
+        self.assertEqual(result.namespace_check.status, "other_namespace_mentioned")
+        summary = summarize([result])
+        self.assertEqual(summary["namespace_checks"], {"other_namespace_mentioned": 1, "not_detected": 0})
+        report = to_markdown({"agent": "v1", "date": "test", "model": "test", "scenarios": 1}, summary, [result])
+        self.assertIn("service-selector-mismatch / incident**: other_namespace_mentioned", report)
+        self.assertIsNone((await _run_case(scenario, "incident", "query", None)).namespace_check)
 
 
 class DeploymentPodTests(unittest.TestCase):
