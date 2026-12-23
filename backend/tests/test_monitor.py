@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import unittest
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -131,20 +132,162 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
                 "recommended_action": "restart",
                 "resource_kind": "Deployment",
                 "resource_name": "worker",
-                "controller": {"kind": "Deployment", "name": "worker", "uid": "deployment-uid"},
+                "controller": {"kind": "ReplicaSet", "name": "worker-old", "uid": "old-rs"},
             }
         )
         apps = Mock()
+        apps.read_namespaced_replica_set.return_value.metadata = SimpleNamespace(
+            uid="old-rs",
+            owner_references=[SimpleNamespace(controller=True, kind="Deployment", name="worker", uid="deployment-uid")],
+        )
+        apps.patch_namespaced_deployment.return_value.metadata = client.V1ObjectMeta(uid="deployment-uid", generation=5)
         with (
             patch("app.core.monitor.client.AppsV1Api", return_value=apps),
             patch("app.core.monitor.record_audit_log", new_callable=AsyncMock),
             patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock),
         ):
             result = await execute_self_healing(db, 17, initiated_by="auto_heal_agent", v1=source)
-        self.assertEqual(apps.patch_namespaced_deployment.call_args.kwargs["body"]["metadata"]["uid"], "deployment-uid")
+        body = apps.patch_namespaced_deployment.call_args.kwargs["body"]
+        self.assertEqual(body["metadata"]["uid"], "deployment-uid")
         self.assertEqual(incident.status, "open")
         self.assertFalse(result["resolved"])
         self.assertEqual(incident.details["remediation_requested_by"], "auto_heal_agent")
+        rollout = incident.details["remediation_rollout"]
+        self.assertEqual(rollout["uid"], "deployment-uid")
+        self.assertEqual(rollout["generation"], 5)
+        annotations = body["spec"]["template"]["metadata"]["annotations"]
+        self.assertEqual(rollout["restarted_at"], annotations["kubectl.kubernetes.io/restartedAt"])
+
+    async def test_later_scan_resolves_only_verified_rollouts_even_with_auto_heal_off(self):
+        for kind in ("Deployment", "StatefulSet", "DaemonSet"):
+            with self.subTest(kind=kind):
+                case = self._pending_rollout(kind)
+                webhook = await self._scan_rollout(case)
+                self.assertEqual(case.incident.status, "resolved")
+                self.assertIn(f"{kind}/worker", case.incident.details["resolution_note"])
+                self.assertEqual(datetime.fromisoformat(case.incident.details["healed_at"]).tzinfo, UTC)
+                self.assertIn("remediation_requested_at", case.incident.details)
+                self.assertEqual(webhook.await_args.kwargs["severity"], "resolved")
+
+    async def test_rollout_needs_stable_replacements_and_the_exact_healthy_revision(self):
+        case = self._pending_rollout("Deployment")
+        for obj, field, value in (
+            (case.source.list_pod_for_all_namespaces.return_value, "items", []),
+            (case.pod.metadata, "uid", "pod-uid"),
+            (case.pod.metadata, "annotations", {}),
+            (case.pod.metadata, "deletion_timestamp", datetime.now(UTC)),
+            (case.pod.status.conditions[0], "status", "False"),
+            (case.pod.status.conditions[0], "last_transition_time", datetime.now(UTC)),
+            (case.apps.read_namespaced_replica_set.return_value.metadata, "owner_references", []),
+            (case.workload.metadata, "uid", "different-workload"),
+            (case.workload.metadata, "generation", 6),
+            (case.workload.status, "observed_generation", 4),
+            (case.workload.status, "available_replicas", 0),
+            (case.workload.spec, "replicas", 2),
+            (case.db.scalar, "return_value", None),  # Request changed or was dismissed during verification.
+        ):
+            with self.subTest(field=field, value=value):
+                original = getattr(obj, field)
+                try:
+                    setattr(obj, field, value)
+                    webhook = await self._scan_rollout(case)
+                finally:
+                    setattr(obj, field, original)
+                self.assertEqual(case.incident.status, "open")
+                self.assertNotIn("resolution_note", case.incident.details)
+                webhook.assert_not_awaited()
+
+    async def test_unverifiable_rollouts_do_not_interrupt_scans(self):
+        incomplete = self._pending_rollout("DaemonSet")
+        del incomplete.incident.details["remediation_rollout"]["generation"]
+        replaced = self._pending_rollout("Deployment")
+        replaced.apps.read_namespaced_replica_set.return_value.metadata.uid = "different-rs"
+        forbidden = self._pending_rollout("StatefulSet")
+        forbidden.apps.read_namespaced_stateful_set.side_effect = client.exceptions.ApiException(status=403)
+        for case in (incomplete, replaced, forbidden):
+            with self.subTest(kind=case.incident.details["resource_kind"]):
+                with self.assertLogs("k8pilot.monitor", level="WARNING"):
+                    webhook = await self._scan_rollout(case)
+                self.assertEqual(case.incident.status, "open")
+                webhook.assert_not_awaited()
+
+    def _pending_rollout(self, kind):
+        source = kube_client()
+        db, incident = self._heal_db(source)
+        restarted_at = "2026-01-01T00:00:00Z"
+        target = {"kind": kind, "name": "worker", "uid": "worker-uid"}
+        incident.details.update(
+            recommended_action="restart",
+            resource_kind=kind,
+            resource_name="worker",
+            remediation_requested_at=restarted_at,
+            remediation_rollout={**target, "generation": 5, "restarted_at": restarted_at},
+        )
+        db.execute.return_value.scalars.return_value.all.return_value = [incident]
+        db.scalar = AsyncMock(return_value=incident)
+        apps = Mock()
+        owner = SimpleNamespace(controller=True, **target)
+        workload = SimpleNamespace(
+            metadata=client.V1ObjectMeta(uid="worker-uid", generation=5),
+            spec=SimpleNamespace(replicas=1, paused=False),
+            status=client.V1DeploymentStatus(
+                observed_generation=5, replicas=1, updated_replicas=1, ready_replicas=1, available_replicas=1
+            ),
+        )
+        if kind == "Deployment":
+            apps.read_namespaced_deployment.return_value = workload
+            apps.read_namespaced_replica_set.return_value.metadata = client.V1ObjectMeta(
+                uid="rs-uid", owner_references=[owner]
+            )
+            owner = SimpleNamespace(controller=True, kind="ReplicaSet", name="worker-new", uid="rs-uid")
+        elif kind == "StatefulSet":
+            workload.status = client.V1StatefulSetStatus(
+                observed_generation=5,
+                replicas=1,
+                updated_replicas=1,
+                ready_replicas=1,
+                available_replicas=1,
+                current_revision="new",
+                update_revision="new",
+            )
+            apps.read_namespaced_stateful_set.return_value = workload
+        else:
+            workload.status = client.V1DaemonSetStatus(
+                observed_generation=5,
+                desired_number_scheduled=1,
+                current_number_scheduled=1,
+                updated_number_scheduled=1,
+                number_ready=1,
+                number_available=1,
+                number_misscheduled=0,
+            )
+            apps.read_namespaced_daemon_set.return_value = workload
+        ready = client.V1PodCondition(
+            type="Ready", status="True", last_transition_time=datetime.now(UTC) - timedelta(minutes=1)
+        )
+        pod = client.V1Pod(
+            metadata=client.V1ObjectMeta(
+                namespace="default",
+                name="worker-new-1",
+                uid="replacement-uid",
+                owner_references=[owner],
+                annotations={"kubectl.kubernetes.io/restartedAt": restarted_at},
+            ),
+            status=client.V1PodStatus(phase="Running", conditions=[ready]),
+        )
+        source.list_pod_for_all_namespaces.return_value.items = [pod]
+        return SimpleNamespace(db=db, incident=incident, source=source, apps=apps, workload=workload, pod=pod)
+
+    async def _scan_rollout(self, case):
+        with (
+            patch("app.core.monitor.is_k8s_available", return_value=True),
+            patch("app.core.monitor.get_k8s_client", return_value=case.source),
+            patch("app.core.monitor.client.AppsV1Api", return_value=case.apps),
+            patch.dict("app.core.monitor.monitor_settings", {"auto_heal_enabled": False}),
+            patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock) as webhook,
+        ):
+            self.assertEqual(await scan_cluster_for_anomalies(case.db), [])
+        return webhook
 
     async def test_scan_deduplicates_an_unverified_remediation_for_the_same_pod(self):
         source = kube_client()

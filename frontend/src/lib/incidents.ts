@@ -21,6 +21,13 @@ export interface IncidentItem {
     resolution_note?: string
     remediation_requested_at?: string
     remediation_message?: string
+    remediation_rollout?: {
+      kind: 'Deployment' | 'StatefulSet' | 'DaemonSet'
+      name: string
+      uid: string
+      generation: number
+      restarted_at: string
+    }
     [key: string]: any
   } | null
   status: 'open' | 'resolved' | 'dismissed'

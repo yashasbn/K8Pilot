@@ -471,7 +471,10 @@ export default function Incidents() {
 
                     {isOpen && details.remediation_requested_at && (
                       <div className="text-xs text-amber-400 font-medium">
-                        Remediation requested: {details.remediation_message}. Verify recovery before dismissing this incident.
+                        Remediation requested: {details.remediation_message}.{' '}
+                        {details.remediation_rollout
+                          ? `A later scan can resolve this incident after verifying generation ${details.remediation_rollout.generation} is healthy.`
+                          : 'Verify recovery before dismissing this incident.'}
                       </div>
                     )}
 

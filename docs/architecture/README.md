@@ -129,6 +129,8 @@ flowchart LR
     API -->|"manual healing request"| Heal["Self-healing handler"]
     Scan -. "auto-healing enabled" .-> Heal
     Heal -->|"restart or delete pod"| K8s
+    Scan -->|"verify pending restarts"| K8s
+    Scan -. "verified recovery" .-> Hook
 ```
 
 Auto-healing is disabled by default. When enabled, eligible detected incidents
@@ -142,9 +144,21 @@ the same cluster, namespace, workload kind and name, even if the pod UID or
 failure reason changes. ReplicaSets are grouped by the inferred Deployment
 name (without the template hash); standalone pods are grouped by name. This
 conservative check can also pause automation for a recreated workload of the
-same name. Manual remediation remains available. Verify recovery before
-dismissing the incident. Automatic recovery verification and rollback are not
-yet implemented.
+same name. Manual remediation remains available.
+
+For new Deployment, StatefulSet, and DaemonSet restarts, the monitor records
+the workload UID, generation returned by Kubernetes, and restart annotation.
+Later scans check these even when auto-healing is off. A scan resolves the
+requesting incident only when the same controller has observed that exact
+generation, all desired replicas are updated, ready and available, and all
+replacement pods have been Ready for at least 30 seconds with no detected
+anomalies. For Deployments, the monitor checks the new ReplicaSet's UID and
+owner rather than relying on its name. It sends a recovery notification after
+committing the resolution.
+
+Missing pods, inaccessible resources, superseded rollouts, pod deletions, and
+older requests without this evidence stay open for review. Verify recovery
+before dismissing them. There is no automatic rollback.
 
 ## Evaluation harness
 
