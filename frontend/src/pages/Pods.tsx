@@ -6,7 +6,7 @@ import {
   Terminal,
   Activity,
   AlertTriangle,
-  RotateCcw,
+  Trash2,
   Sparkles,
   X,
   Copy,
@@ -207,7 +207,7 @@ export default function Pods() {
             pod={selectedPod}
             metric={podMetrics[`${selectedPod.namespace}/${selectedPod.name}`]}
             onClose={() => setSelectedPod(null)}
-            onRestartSuccess={() => refetchPods()}
+            onDeleteSuccess={() => refetchPods()}
             onDiagnose={prompt => {
               navigate('/ai', { state: { initialPrompt: prompt } })
             }}
@@ -248,13 +248,13 @@ function PodDrawer({
   pod,
   metric,
   onClose,
-  onRestartSuccess,
+  onDeleteSuccess,
   onDiagnose,
 }: {
   pod: any
   metric?: any
   onClose: () => void
-  onRestartSuccess: () => void
+  onDeleteSuccess: () => void
   onDiagnose: (prompt: string) => void
 }) {
   const [tab, setTab] = useState<'logs' | 'events' | 'details' | 'terminal'>('logs')
@@ -265,7 +265,7 @@ function PodDrawer({
   const [logs, setLogs] = useState<string>('')
   const [logsLoading, setLogsLoading] = useState(false)
   const [copied, setCopied] = useState(false)
-  const [restarting, setRestarting] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const logsEndRef = useRef<HTMLDivElement>(null)
 
   const fetchLogs = async () => {
@@ -324,17 +324,17 @@ function PodDrawer({
     setTimeout(() => setCopied(false), 2000)
   }
 
-  const restartPod = async () => {
-    if (!confirm(`Are you sure you want to delete pod '${pod.name}'? The controlling deployment will automatically recreate it.`)) return
-    setRestarting(true)
+  const deletePod = async () => {
+    if (!confirm(`Delete pod '${pod.name}' in namespace '${pod.namespace}'?\n\nDeletion may be permanent. Kubernetes may not create a replacement.`)) return
+    setDeleting(true)
     try {
       await axios.post('/api/actions/delete-pod', { name: pod.name, namespace: pod.namespace })
-      onRestartSuccess()
+      onDeleteSuccess()
       onClose()
     } catch (err: any) {
-      alert(`Failed to restart pod: ${err?.response?.data?.detail || err.message}`)
+      alert(`Failed to delete pod: ${err?.response?.data?.detail || err.message}`)
     } finally {
-      setRestarting(false)
+      setDeleting(false)
     }
   }
 
@@ -396,12 +396,12 @@ Provide a structured technical diagnosis:
           </button>
 
           <button
-            onClick={restartPod}
-            disabled={restarting}
+            onClick={deletePod}
+            disabled={deleting}
             className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-rose-500/10 hover:bg-rose-600 text-rose-300 hover:text-white font-medium text-xs transition-all border border-rose-500/20"
           >
-            <RotateCcw size={12} className={restarting ? 'animate-spin' : ''} />
-            <span>Restart Pod</span>
+            <Trash2 size={12} />
+            <span>{deleting ? 'Deleting...' : 'Delete Pod'}</span>
           </button>
         </div>
       </div>

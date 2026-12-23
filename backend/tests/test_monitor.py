@@ -89,6 +89,53 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             await execute_self_healing(db, 17, v1=source)
         source.delete_namespaced_pod.assert_not_called()
 
+    async def test_automatic_heal_never_deletes_a_standalone_pod(self):
+        for action in ("delete_pod", "restart"):
+            with self.subTest(action=action):
+                source = kube_client()
+                db, incident = self._heal_db(source)
+                incident.details.update(action_payload={"kind": "Pod", "action": action}, pod_resource_version="23")
+                with (
+                    patch("app.core.monitor.record_audit_log", new_callable=AsyncMock),
+                    patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock),
+                    self.assertRaises(ClusterHealConflict),
+                ):
+                    await execute_self_healing(db, 17, initiated_by="auto_heal_agent", v1=source)
+                source.delete_namespaced_pod.assert_not_called()
+                self.assertNotIn("remediation_requested_at", incident.details)
+
+    async def test_automatic_deletion_requires_a_live_matching_controller_and_unchanged_pod(self):
+        source = kube_client()
+        db, incident = self._heal_db(source)
+        incident.details["controller"] = {"kind": "ReplicaSet", "name": "worker-rs", "uid": "rs-uid"}
+        apps = Mock()
+        owner = apps.read_namespaced_replica_set.return_value
+        with (
+            patch("app.core.monitor.client.AppsV1Api", return_value=apps),
+            patch("app.core.monitor.record_audit_log", new_callable=AsyncMock),
+            patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock),
+        ):
+            for version, uid, deleting, replicas in (
+                (None, "rs-uid", None, 1),
+                ("23", "other-uid", None, 1),
+                ("23", "rs-uid", datetime.now(UTC), 1),
+                ("23", "rs-uid", None, 0),
+            ):
+                with self.subTest(version=version, uid=uid, deleting=deleting, replicas=replicas):
+                    incident.details["pod_resource_version"] = version
+                    owner.metadata = client.V1ObjectMeta(uid=uid, deletion_timestamp=deleting)
+                    owner.spec.replicas = replicas
+                    with self.assertRaises(ClusterHealConflict):
+                        await execute_self_healing(db, 17, initiated_by="auto_heal_agent", v1=source)
+            source.delete_namespaced_pod.assert_not_called()
+            incident.details["pod_resource_version"] = "23"
+            owner.metadata = client.V1ObjectMeta(uid="rs-uid")
+            owner.spec.replicas = 1
+            await execute_self_healing(db, 17, initiated_by="auto_heal_agent", v1=source)
+        preconditions = source.delete_namespaced_pod.call_args.kwargs["body"].preconditions
+        self.assertEqual(preconditions.uid, "pod-uid")
+        self.assertEqual(preconditions.resource_version, "23")
+
     async def test_accepted_pod_deletion_stays_open_until_manually_reviewed(self):
         source = kube_client()
         db, incident = self._heal_db(source)
@@ -296,10 +343,51 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         heal, webhook = await self._scan_crash_loop(db, incident, source, None, "test-pod", uid="pod-uid")
         self.assertEqual(incident.status, "open")
         self.assertEqual(incident.details["message"], "still failing")
+        self.assertEqual(incident.details["recommended_action"], "review_pod")
+        self.assertEqual(incident.details["action_payload"], {})
         self.assertIn("remediation_requested_at", incident.details)
         db.add.assert_not_called()
         webhook.assert_not_awaited()
         heal.assert_not_awaited()
+
+    async def test_scan_reports_unmanaged_pods_for_review_without_auto_healing(self):
+        for phase, waiting_reason, refs in (
+            ("Running", "CrashLoopBackOff", []),
+            ("Pending", "ImagePullBackOff", []),
+            ("Failed", None, []),
+            ("Unknown", None, [SimpleNamespace(controller=False, kind="ReplicaSet", name="old", uid="rs-uid")]),
+            ("Failed", None, [SimpleNamespace(controller=True, kind="Job", name="batch", uid="job-uid")]),
+            ("Failed", None, [SimpleNamespace(controller=True, kind="ReplicaSet", name="worker", uid=None)]),
+        ):
+            with self.subTest(phase=phase, refs=refs):
+                source = kube_client()
+                db, incident = self._heal_db(source)
+                statuses = []
+                if waiting_reason:
+                    state = client.V1ContainerState(waiting=client.V1ContainerStateWaiting(reason=waiting_reason))
+                    statuses.append(SimpleNamespace(name="worker", restart_count=0, state=state))
+                pod = client.V1Pod(
+                    metadata=client.V1ObjectMeta(
+                        name="standalone",
+                        namespace="default",
+                        uid="other-uid",
+                        resource_version="23",
+                        owner_references=refs,
+                    ),
+                    status=client.V1PodStatus(phase=phase, container_statuses=statuses),
+                )
+                heal, webhook = await self._scan_pod(db, incident, source, pod)
+                heal.assert_not_awaited()
+                webhook.assert_awaited_once()
+                saved = db.add.call_args.args[0]
+                self.assertEqual(saved.status, "open")
+                self.assertEqual(saved.details["recommended_action"], "review_pod")
+                self.assertFalse(saved.details["action_payload"])
+                self.assertNotIn("remediation_requested_at", saved.details)
+                db.execute.return_value.scalar_one_or_none.return_value = saved
+                with self.assertRaises(ClusterHealConflict):
+                    await execute_self_healing(db, saved.id, v1=source)
+                source.delete_namespaced_pod.assert_not_called()
 
     async def test_replacement_pod_is_reported_without_repeating_pending_remediation(self):
         for kind, previous, replacement in (
@@ -353,10 +441,17 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         )
         pod = SimpleNamespace(
             metadata=SimpleNamespace(
-                namespace="default", name="new-pod" if kind else name, uid=uid, owner_references=refs
+                namespace="default",
+                name="new-pod" if kind else name,
+                uid=uid,
+                resource_version="23",
+                owner_references=refs,
             ),
             status=SimpleNamespace(phase="Running", container_statuses=[status]),
         )
+        return await self._scan_pod(db, incident, source, pod)
+
+    async def _scan_pod(self, db, incident, source, pod):
         source.list_pod_for_all_namespaces.return_value.items = [pod]
         db.execute.return_value = Mock(scalars=Mock(return_value=Mock(all=Mock(return_value=[incident]))))
         db.add = Mock()

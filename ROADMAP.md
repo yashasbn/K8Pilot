@@ -57,7 +57,7 @@ main
      - Clickable pod rows opening a slide-out drawer with dark blurred backdrop overlay.
      - Live container logs viewer (tail selector: 50, 100, 250 lines, auto-refresh, copy to clipboard).
      - Pod-specific events tab and detailed container statuses.
-     - 1-click actions: *Restart Pod* and *Diagnose with AI* (with structured SRE diagnostic context).
+     - *Delete Pod* with a confirmation warning and *Diagnose with AI* with structured SRE diagnostic context.
   5. **SRE Diagnostic Intelligence & Safety**:
      - Intelligent prompt routing: separates technical SRE diagnostic requests from mutating actions.
      - Dynamic target-namespace resolution (e.g. `kube-system`).
@@ -143,7 +143,7 @@ main
      - Resolves top-level owner references (Deployment, StatefulSet, DaemonSet, Job, or standalone Pod).
      - Intelligent deduplication: prevents database spam by tracking and updating existing open incidents with last-seen timestamps and state changes.
   2. **Self-Healing Remediation Engine (`backend/app/api/incidents.py`)**:
-     - Automated and 1-click self-healing: supports rolling restarts for Deployments, StatefulSets, DaemonSets, and direct Pod recreation.
+     - Automated and 1-click self-healing: supports rolling restarts for Deployments, StatefulSets and DaemonSets, and guarded deletion of controller-managed pods. Pods without a supported controller require manual review.
      - Autonomous Auto-Heal Agent mode: toggleable dynamic setting to automatically remediate known recoverable failures immediately upon detection.
      - Integrated mutation audit logging: records all self-healing actions into PostgreSQL `AuditLog` with before/after state and initiator tags.
   3. **Incident Command Center UI (`/incidents`)**:

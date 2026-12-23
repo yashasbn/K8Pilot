@@ -172,7 +172,7 @@ sequenceDiagram
     deactivate BE
     Chat->>Dev: Renders markdown diagnosis (Root Cause, Impact, Recommendation)
 
-    opt Remediation Action Proposed (e.g. Restart Pod / Scale Deployment)
+    opt Remediation Action Proposed (e.g. Delete Pod / Scale Deployment)
         Chat->>Dev: Displays "Cluster Authorization Required" card
         Dev->>Chat: Reviews diff & clicks "Confirm & Run"
         Chat->>BE: POST /api/ai/execute-action { action: "restart", ... }
@@ -265,7 +265,7 @@ flowchart TD
     end
 
     subgraph Class2["⚡ Mutating & Destructive Operations"]
-        M1["Delete Pod (Restart)"]:::mutateStyle
+        M1["Delete Pod (may be permanent)"]:::mutateStyle
         M2["Scale Deployment"]:::mutateStyle
         M3["Rollout Restart"]:::mutateStyle
         M4["Apply / Create Manifest"]:::mutateStyle
@@ -320,7 +320,8 @@ flowchart TD
         ActionPicker{"Target Controller Kind?"}:::healStyle
         RolloutDep["Patch Deployment<br/>(restartedAt rollout)"]:::k8sStyle
         RolloutSTS["Patch StatefulSet or DaemonSet<br/>(restartedAt rollout)"]:::k8sStyle
-        RecreatePod["Delete Pod<br/>(replacement depends on controller)"]:::k8sStyle
+        ReviewPod["Manual review only<br/>(diagnose or dismiss)"]:::dbStyle
+        DeletePod["Delete Pod<br/>(automatic: check live controller,<br/>pod UID and resource version)"]:::k8sStyle
         AuditTrail["Record AuditLog<br/>(action: auto_heal)"]:::auditStyle
         Pending["Accepted request: keep incident open"]:::dbStyle
         Verify{"Later scan verifies exact rollout<br/>and replacement pod readiness?"}:::monitorStyle
@@ -346,15 +347,16 @@ flowchart TD
     UpdateIncident --> IncTable
     CreateIncident --> IncTable
 
-    IncTable --> ModeCheck
+    IncTable -->|No supported controller| ReviewPod
+    IncTable -->|Supported controller| ModeCheck
     ModeCheck -->|Execute| ActionPicker
     ActionPicker -->|Deployment| RolloutDep
     ActionPicker -->|StatefulSet or DaemonSet| RolloutSTS
-    ActionPicker -->|Pod| RecreatePod
+    ActionPicker -->|Pod| DeletePod
 
     RolloutDep --> AuditTrail
     RolloutSTS --> AuditTrail
-    RecreatePod --> AuditTrail
+    DeletePod --> AuditTrail
     AuditTrail -->|Accepted| Pending
     Pending --> IncTable
     Pending -->|Workload restart| Verify

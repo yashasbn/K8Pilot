@@ -137,6 +137,21 @@ Auto-healing is disabled by default. When enabled, eligible detected incidents
 can trigger the self-healing handler; an operator can also request healing
 manually. See the [monitor](../../backend/app/core/monitor.py) and
 [incident routes](../../backend/app/api/incidents.py).
+
+The monitor only considers controlling owner references with a name and UID.
+Standalone pods, Job pods, and pods without a supported controller stay open
+for review (`review_pod`). They can be diagnosed or dismissed, but the
+incident healing endpoint returns HTTP 409. The separate **Delete Pod**
+action in the Pods drawer requires confirmation and may be permanent.
+
+Before automatic pod deletion, including a restart that falls back to deletion,
+the monitor reads the owning ReplicaSet, StatefulSet, DaemonSet, or
+ReplicationController. Its UID must still match, it must not be terminating,
+and it must request at least one replica or scheduled pod. Kubernetes also
+checks the pod UID and resource version from the scan as delete preconditions,
+so a change such as removing an owner reference prevents deletion. These
+checks do not guarantee that a replacement will be created or become Ready.
+
 An accepted restart or pod deletion leaves its incident open and records the
 remediation request; it does not prove recovery. While that incident is open,
 the monitor still reports new failures but skips further automatic actions for
@@ -144,7 +159,7 @@ the same cluster, namespace, workload kind and name, even if the pod UID or
 failure reason changes. ReplicaSets are grouped by the inferred Deployment
 name (without the template hash); standalone pods are grouped by name. This
 conservative check can also pause automation for a recreated workload of the
-same name. Manual remediation remains available.
+same name. Manual remediation remains available for eligible incidents.
 
 For new Deployment, StatefulSet, and DaemonSet restarts, the monitor records
 the workload UID, generation returned by Kubernetes, and restart annotation.

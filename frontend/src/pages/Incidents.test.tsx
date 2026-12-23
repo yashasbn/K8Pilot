@@ -19,7 +19,12 @@ describe('incident remediation', () => {
     vi.resetAllMocks()
   })
 
-  function renderIncidents(rollout?: NonNullable<IncidentItem['details']>['remediation_rollout']) {
+  const pendingRequest = {
+    remediation_requested_at: '2026-01-01T00:00:00Z',
+    remediation_message: 'Triggered rolling restart',
+  }
+
+  function renderIncidents(details: IncidentItem['details'] = pendingRequest) {
     mockedAxios.get.mockImplementation(async (url) => {
       if (String(url).startsWith('/api/incidents?')) {
         return { data: [{
@@ -28,11 +33,7 @@ describe('incident remediation', () => {
           namespace: 'shop',
           severity: 'critical',
           status: 'open',
-          details: {
-            remediation_requested_at: '2026-01-01T00:00:00Z',
-            remediation_message: 'Triggered rolling restart',
-            remediation_rollout: rollout,
-          },
+          details,
         }] }
       }
       return { data: {} }
@@ -48,10 +49,22 @@ describe('incident remediation', () => {
 
   it('identifies the rollout awaiting automatic verification without claiming recovery', async () => {
     renderIncidents({
-      kind: 'Deployment', name: 'worker', uid: 'worker-uid', generation: 5, restarted_at: '2026-01-01T00:00:00Z',
+      ...pendingRequest,
+      remediation_rollout: {
+        kind: 'Deployment', name: 'worker', uid: 'worker-uid', generation: 5, restarted_at: '2026-01-01T00:00:00Z',
+      },
     })
     expect(await screen.findByText(/after verifying generation 5 is healthy/i)).toBeInTheDocument()
     expect(screen.queryByText(/Resolution:/i)).not.toBeInTheDocument()
+  })
+
+  it('keeps diagnosis and dismissal available instead of offering to heal a review-only pod', async () => {
+    renderIncidents({ recommended_action: 'review_pod' })
+
+    expect(await screen.findByText(/no supported replacement controller/i)).toHaveTextContent(/permanent/i)
+    expect(screen.queryByRole('button', { name: 'Auto-Heal' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Diagnose with AI' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
   })
 
   it('displays the unverified status and asks for confirmation before triggering remediation', async () => {
