@@ -319,9 +319,11 @@ flowchart TD
         ModeCheck{"Auto-Heal Enabled or<br/>1-Click User Approval?"}:::healStyle
         ActionPicker{"Target Controller Kind?"}:::healStyle
         RolloutDep["Patch Deployment<br/>(restartedAt rollout)"]:::k8sStyle
-        RolloutSTS["Patch StatefulSet<br/>(restartedAt rollout)"]:::k8sStyle
-        RecreatePod["Delete Pod<br/>(trigger fresh recreate)"]:::k8sStyle
+        RolloutSTS["Patch StatefulSet or DaemonSet<br/>(restartedAt rollout)"]:::k8sStyle
+        RecreatePod["Delete Pod<br/>(replacement depends on controller)"]:::k8sStyle
         AuditTrail["Record AuditLog<br/>(action: auto_heal)"]:::auditStyle
+        Pending["Accepted request: keep incident open"]:::dbStyle
+        Verify{"Later scan verifies exact rollout<br/>and replacement pod readiness?"}:::monitorStyle
         ResolveInc["Mark Incident: resolved / healed"]:::dbStyle
     end
 
@@ -347,13 +349,16 @@ flowchart TD
     IncTable --> ModeCheck
     ModeCheck -->|Execute| ActionPicker
     ActionPicker -->|Deployment| RolloutDep
-    ActionPicker -->|StatefulSet| RolloutSTS
+    ActionPicker -->|StatefulSet or DaemonSet| RolloutSTS
     ActionPicker -->|Pod| RecreatePod
 
     RolloutDep --> AuditTrail
     RolloutSTS --> AuditTrail
     RecreatePod --> AuditTrail
-    AuditTrail --> ResolveInc
+    AuditTrail -->|Accepted| Pending
+    Pending --> IncTable
+    Pending -->|Workload restart| Verify
+    Verify -->|Yes| ResolveInc
     ResolveInc --> IncTable
 
     style MonitorLoop fill:#0f172a,stroke:#3b82f6,stroke-width:1.5px,color:#93c5fd

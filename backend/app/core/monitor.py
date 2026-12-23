@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +12,7 @@ from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from app.core.audit import record_audit_log
 from app.core.config import settings
@@ -20,6 +21,9 @@ from app.core.kubernetes import get_k8s_client, is_k8s_available
 from app.models.audit import ClusterIncident
 
 logger = logging.getLogger("k8pilot.monitor")
+
+_RESTART_ANNOTATION = "kubectl.kubernetes.io/restartedAt"
+_MIN_READY_SECONDS = 30
 
 # In-memory settings for background monitor
 monitor_settings = {
@@ -84,6 +88,22 @@ def _deployment_name(replica_set: str) -> str:
     return replica_set.rsplit("-", 1)[0]
 
 
+def _controller_ref(metadata: client.V1ObjectMeta) -> dict[str, str] | None:
+    for ref in metadata.owner_references or []:
+        if ref.controller:
+            return {"kind": ref.kind, "name": ref.name, "uid": ref.uid}
+    return None
+
+
+def _deployment_owner(apps: client.AppsV1Api, namespace: str, controller: dict[str, str]) -> dict[str, str]:
+    replica_set = apps.read_namespaced_replica_set(
+        name=controller["name"], namespace=namespace, _request_timeout=(3, 10)
+    )
+    if replica_set.metadata.uid != controller.get("uid"):
+        raise ClusterHealConflict("The incident's ReplicaSet no longer matches.")
+    return _controller_ref(replica_set.metadata) or {}
+
+
 def _remediation_scope(details: dict[str, Any]) -> tuple[str, str]:
     # Pod deletions also need to block retries against the owning workload.
     controller = details.get("controller") or {}
@@ -107,11 +127,159 @@ def _extract_workload_owner(pod) -> dict[str, str]:
     return {"kind": "Pod", "name": pod.metadata.name}
 
 
+def _rollout_ready(
+    v1: client.CoreV1Api,
+    namespace: str,
+    rollout: dict[str, Any],
+    pods: list[client.V1Pod],
+    original_uid: str,
+    ready_before: datetime,
+) -> bool:
+    # A name match only selects candidates. Verify the real owner chain, including the new ReplicaSet.
+    controller = _controller_ref(pods[0].metadata)
+    if not controller or not controller.get("uid"):
+        return False
+    for pod in pods:
+        if (
+            not pod.metadata.uid
+            or pod.metadata.uid == original_uid
+            or pod.metadata.deletion_timestamp
+            or _controller_ref(pod.metadata) != controller
+            or (pod.metadata.annotations or {}).get(_RESTART_ANNOTATION) != rollout["restarted_at"]
+            or pod.status.phase != "Running"
+            or not any(
+                condition.type == "Ready"
+                and condition.status == "True"
+                and condition.last_transition_time
+                and condition.last_transition_time.tzinfo
+                and condition.last_transition_time <= ready_before
+                for condition in pod.status.conditions or []
+            )
+        ):
+            return False
+
+    apps = client.AppsV1Api(v1.api_client)
+    if controller["kind"] == "ReplicaSet":
+        controller = _deployment_owner(apps, namespace, controller)
+    if any(controller.get(key) != rollout[key] for key in ("kind", "name", "uid")):
+        return False
+
+    kind = rollout["kind"]
+    read_workload = {
+        "Deployment": apps.read_namespaced_deployment,
+        "StatefulSet": apps.read_namespaced_stateful_set,
+        "DaemonSet": apps.read_namespaced_daemon_set,
+    }.get(kind)
+    if not read_workload:
+        return False
+    workload = read_workload(name=rollout["name"], namespace=namespace, _request_timeout=(3, 10))
+    status = workload.status
+    if (
+        not status
+        or workload.metadata.deletion_timestamp
+        or workload.metadata.uid != rollout["uid"]
+        or workload.metadata.generation != rollout["generation"]
+        or status.observed_generation != rollout["generation"]
+    ):
+        return False
+
+    if kind == "DaemonSet":
+        return (
+            status.number_misscheduled == 0
+            and not status.number_unavailable
+            and len(pods)
+            == status.desired_number_scheduled
+            == status.current_number_scheduled
+            == status.updated_number_scheduled
+            == status.number_ready
+            == status.number_available
+        )
+    if kind == "StatefulSet" and (not status.current_revision or status.current_revision != status.update_revision):
+        return False
+    if kind == "Deployment" and (workload.spec.paused or status.unavailable_replicas):
+        return False
+    return (
+        len(pods)
+        == workload.spec.replicas
+        == status.replicas
+        == status.updated_replicas
+        == status.ready_replicas
+        == status.available_replicas
+    )
+
+
+async def _verify_rollouts(
+    db: AsyncSession,
+    v1: client.CoreV1Api,
+    cluster_id: str,
+    scan_started: datetime,
+    rollout_pods: dict[tuple[str, str, str], list[client.V1Pod]],
+) -> list[tuple[ClusterIncident, str]]:
+    if not rollout_pods:
+        return []
+    stmt = select(ClusterIncident).where(
+        ClusterIncident.status == "open",
+        ClusterIncident.details["cluster_id"].as_string() == cluster_id,
+        ClusterIncident.details["remediation_requested_at"].as_string() < scan_started.isoformat(),
+        ClusterIncident.details["remediation_rollout"]["uid"].as_string().is_not(None),
+    )
+    result = await db.execute(stmt)
+    ready_before = scan_started - timedelta(seconds=_MIN_READY_SECONDS)
+    verified = []
+    for incident in result.scalars().all():
+        details = incident.details or {}
+        rollout = details.get("remediation_rollout")
+        if (
+            not details.get("pod_uid")
+            or not isinstance(rollout, dict)
+            or not all(rollout.get(key) for key in ("kind", "name", "uid", "generation", "restarted_at"))
+        ):
+            logger.warning("Incomplete rollout evidence for incident %s; leaving it open", incident.id)
+            continue
+        pods = rollout_pods.get((incident.namespace, rollout["kind"], rollout["name"]))
+        if not pods:
+            continue
+        try:
+            ready = await asyncio.to_thread(
+                _rollout_ready, v1, incident.namespace, rollout, pods, details["pod_uid"], ready_before
+            )
+        except (ApiException, ClusterHealConflict, Urllib3HTTPError, OSError) as exc:
+            logger.warning("Cannot verify rollout for incident %s: %s", incident.id, type(exc).__name__)
+            continue
+        if not ready:
+            continue
+
+        # Lock only after the network reads. A dismissal, retry or competing scan may have won.
+        current = await db.scalar(
+            stmt.where(
+                ClusterIncident.id == incident.id,
+                ClusterIncident.details["remediation_requested_at"].as_string() == details["remediation_requested_at"],
+            )
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if current is None:
+            continue
+        note = (
+            f"Verified {rollout['kind']}/{rollout['name']} generation {rollout['generation']}: "
+            f"all replacement pods Ready for at least {_MIN_READY_SECONDS} seconds."
+        )
+        current.status = "resolved"
+        current.details = {
+            **(current.details or {}),
+            "healed_at": datetime.now(UTC).isoformat(),
+            "resolution_note": note,
+        }
+        verified.append((current, note))
+    return verified
+
+
 async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
     """Scan cluster pods and events for critical failures and persist incidents."""
     if not is_k8s_available():
         raise ClusterScanError("No Kubernetes cluster configured.")
 
+    scan_started = datetime.now(UTC)
     anomalies: list[dict[str, Any]] = []
     try:
         v1 = get_k8s_client()
@@ -123,17 +291,18 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
         raise ClusterScanError("Could not scan the Kubernetes cluster.") from e
 
     pod_identities = {}
+    rollout_pods: dict[tuple[str, str, str], list[client.V1Pod]] = {}
     for pod in pods:
         ns = pod.metadata.namespace
         pod_name = pod.metadata.name
         owner = _extract_workload_owner(pod)
-        controller = next((ref for ref in pod.metadata.owner_references or [] if ref.controller), None)
         pod_identities[ns, pod_name] = {
             "pod_uid": pod.metadata.uid,
-            "controller": (
-                {"kind": controller.kind, "name": controller.name, "uid": controller.uid} if controller else None
-            ),
+            "controller": _controller_ref(pod.metadata),
         }
+        if pod_identities[ns, pod_name]["controller"]:
+            scope = _remediation_scope(pod_identities[ns, pod_name])
+            rollout_pods.setdefault((ns, *scope), []).append(pod)
         phase = pod.status.phase or "Unknown"
 
         # Check container statuses
@@ -300,6 +469,8 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
         )
         result = await db.execute(stmt)
         scope = _remediation_scope({**item, **identity})
+        # Any current anomaly rules out recovery for this workload.
+        rollout_pods.pop((item["namespace"], *scope), None)
         existing = None
         pending = None
         for inc in result.scalars().all():
@@ -373,7 +544,15 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
                 except Exception as ex:
                     logger.error(f"Auto-heal failed for incident {new_incident.id}: {ex}")
 
+    verified = await _verify_rollouts(db, v1, cluster_id, scan_started, rollout_pods)
     await db.commit()
+    for incident, note in verified:
+        await send_webhook_notification(
+            title=f"Recovery verified: {incident.title}",
+            message=note,
+            severity="resolved",
+            namespace=incident.namespace,
+        )
     return anomalies
 
 
@@ -385,7 +564,7 @@ async def execute_self_healing(
     v1: client.CoreV1Api | None = None,
 ) -> dict[str, Any]:
     """Execute automated remediation action for a detected incident."""
-    stmt = select(ClusterIncident).where(ClusterIncident.id == incident_id)
+    stmt = select(ClusterIncident).where(ClusterIncident.id == incident_id).with_for_update()
     result = await db.execute(stmt)
     incident = result.scalar_one_or_none()
 
@@ -419,6 +598,7 @@ async def execute_self_healing(
 
     heal_message = ""
     success = False
+    rollout = None
 
     try:
         now_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -432,34 +612,24 @@ async def execute_self_healing(
             }[target_kind]
             controller = details.get("controller") or {}
             if kind == "Deployment" and controller.get("kind") == "ReplicaSet":
-                replica_set = await asyncio.to_thread(
-                    apps.read_namespaced_replica_set,
-                    name=controller["name"],
-                    namespace=namespace,
-                    _request_timeout=(3, 10),
-                )
-                if replica_set.metadata.uid != controller.get("uid"):
-                    raise ClusterHealConflict("The incident's ReplicaSet no longer matches.")
-                controller = next(
-                    (
-                        {"kind": ref.kind, "name": ref.name, "uid": ref.uid}
-                        for ref in replica_set.metadata.owner_references or []
-                        if ref.controller
-                    ),
-                    {},
-                )
+                controller = await asyncio.to_thread(_deployment_owner, apps, namespace, controller)
             if controller.get("kind") != kind or controller.get("name") != target_name or not controller.get("uid"):
                 raise ClusterHealConflict("The incident's workload owner could not be verified.")
-            await asyncio.to_thread(
+            patched = await asyncio.to_thread(
                 patch_workload,
                 name=target_name,
                 namespace=namespace,
                 _request_timeout=(3, 10),
                 body={
                     "metadata": {"uid": controller["uid"]},
-                    "spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": now_ts}}}},
+                    "spec": {"template": {"metadata": {"annotations": {_RESTART_ANNOTATION: now_ts}}}},
                 },
             )
+            metadata = patched.metadata if patched else None
+            if metadata and metadata.uid == controller["uid"] and metadata.generation:
+                rollout = {**controller, "generation": metadata.generation, "restarted_at": now_ts}
+            else:
+                logger.warning("Restart accepted without a verifiable workload revision for incident %s", incident_id)
             heal_message = f"Triggered rolling restart for {kind} '{target_name}' in namespace '{namespace}'"
             success = True
 
@@ -503,19 +673,28 @@ async def execute_self_healing(
         details["remediation_requested_at"] = datetime.now(UTC).isoformat()
         details["remediation_requested_by"] = initiated_by
         details["remediation_message"] = heal_message
+        if rollout:
+            details["remediation_rollout"] = rollout
+        else:
+            details.pop("remediation_rollout", None)
         incident.details = details
         await db.commit()
 
+        message = (
+            f"{heal_message}. The monitor will check rollout health on later scans."
+            if rollout
+            else f"{heal_message}. Verify recovery before dismissing the incident."
+        )
         await send_webhook_notification(
             title=f"Remediation requested: {incident.title}",
-            message=f"{heal_message}. Verify recovery before dismissing the incident.",
+            message=message,
             severity="warning",
             namespace=namespace,
         )
 
         return {
             "status": "success",
-            "message": f"{heal_message}. Verify recovery before dismissing the incident.",
+            "message": message,
             "incident_id": incident_id,
             "resolved": False,
         }
