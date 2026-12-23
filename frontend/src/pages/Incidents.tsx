@@ -469,6 +469,12 @@ export default function Incidents() {
                       </p>
                     )}
 
+                    {isOpen && details.remediation_requested_at && (
+                      <div className="text-xs text-amber-400 font-medium">
+                        Remediation requested: {details.remediation_message}. Verify recovery before dismissing this incident.
+                      </div>
+                    )}
+
                     {/* Resolution Note if resolved */}
                     {details.resolution_note && (
                       <div className="flex items-center gap-2 text-xs text-emerald-400 font-medium">
@@ -499,7 +505,11 @@ export default function Incidents() {
                     {/* Auto-Heal Action */}
                     {isOpen && (
                       <button
-                        onClick={() => healMutation.mutate(inc.id)}
+                        onClick={() => {
+                          if (confirm(`Run remediation for incident #${inc.id} in namespace '${inc.namespace}'? This may restart a workload or delete a pod.`)) {
+                            healMutation.mutate(inc.id)
+                          }
+                        }}
                         disabled={isHealPending}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-blue-600 hover:from-purple-500 hover:to-blue-500 text-white text-xs font-semibold shadow-md shadow-purple-600/20 transition disabled:opacity-50"
                         title="Execute automated remediation (e.g. rolling restart or recreate pod)"

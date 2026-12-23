@@ -19,6 +19,8 @@ export interface IncidentItem {
     healed_at?: string
     healed_by?: string
     resolution_note?: string
+    remediation_requested_at?: string
+    remediation_message?: string
     [key: string]: any
   } | null
   status: 'open' | 'resolved' | 'dismissed'
