@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_log
@@ -79,6 +79,21 @@ async def send_webhook_notification(
         return False
 
 
+def _deployment_name(replica_set: str) -> str:
+    # A rollout changes the <pod-template-hash> suffix of the ReplicaSet name.
+    return replica_set.rsplit("-", 1)[0]
+
+
+def _remediation_scope(details: dict[str, Any]) -> tuple[str, str]:
+    # Pod deletions also need to block retries against the owning workload.
+    controller = details.get("controller") or {}
+    kind = controller.get("kind") or details.get("resource_kind") or "Pod"
+    name = controller.get("name") or details.get("resource_name") or details.get("pod_name") or ""
+    if kind == "ReplicaSet":
+        return "Deployment", _deployment_name(name)
+    return kind, name
+
+
 def _extract_workload_owner(pod) -> dict[str, str]:
     """Find the top-level workload owner for a pod (Deployment, StatefulSet, DaemonSet, Job, or Pod)."""
     owner_refs = pod.metadata.owner_references or []
@@ -86,11 +101,7 @@ def _extract_workload_owner(pod) -> dict[str, str]:
         kind = ref.kind
         name = ref.name
         if kind == "ReplicaSet":
-            # Typical RS name is <deployment>-<pod-template-hash>
-            # Owner of ReplicaSet is usually Deployment
-            parts = name.rsplit("-", 1)
-            deployment_name = parts[0] if len(parts) == 2 else name
-            return {"kind": "Deployment", "name": deployment_name}
+            return {"kind": "Deployment", "name": _deployment_name(name)}
         if kind in ("StatefulSet", "DaemonSet", "Job"):
             return {"kind": kind, "name": name}
     return {"kind": "Pod", "name": pod.metadata.name}
@@ -267,10 +278,18 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
             )
 
     # Deduplicate and sync to database
-    detected_incidents = []
     for item in anomalies:
         identity = pod_identities[item["namespace"], item["pod_name"]]
-        # Check if an open incident exists for this pod and reason
+        auto_heal = monitor_settings.get("auto_heal_enabled") and item["recommended_action"] in (
+            "restart",
+            "delete_pod",
+        )
+        if auto_heal:
+            # Overlapping timer and API scans must see each other's committed requests.
+            # A successful heal commits mid-scan, releasing this transaction lock.
+            await db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"k8pilot:scan:{cluster_id}"))))
+
+        # Deduplicate by pod and reason, but guard automatic actions across the workload.
         stmt = (
             select(ClusterIncident)
             .where(
@@ -280,16 +299,18 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
             .order_by(ClusterIncident.id.desc())
         )
         result = await db.execute(stmt)
+        scope = _remediation_scope({**item, **identity})
         existing = None
+        pending = None
         for inc in result.scalars().all():
             inc_details = inc.details or {}
-            if (
-                inc_details.get("cluster_id") == cluster_id
-                and inc_details.get("pod_uid") == identity["pod_uid"]
-                and inc_details.get("reason") == item["reason"]
-            ):
+            if inc_details.get("cluster_id") != cluster_id:
+                continue
+            if inc_details.get("pod_uid") == identity["pod_uid"] and inc_details.get("reason") == item["reason"]:
                 existing = inc
                 break
+            if inc_details.get("remediation_requested_at") and _remediation_scope(inc_details) == scope:
+                pending = inc
 
         if existing:
             # Update last seen details
@@ -302,7 +323,6 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
                 }
             )
             existing.details = current_details
-            detected_incidents.append(existing)
         else:
             # Create new incident record
             now = datetime.now(UTC)
@@ -331,7 +351,6 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
             )
             db.add(new_incident)
             await db.flush()
-            detected_incidents.append(new_incident)
 
             await send_webhook_notification(
                 title=item["title"],
@@ -341,7 +360,14 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
             )
 
             # Auto-healing execution if configured
-            if monitor_settings.get("auto_heal_enabled") and item["recommended_action"] in ("restart", "delete_pod"):
+            if auto_heal and monitor_settings.get("auto_heal_enabled"):
+                if pending:
+                    logger.info(
+                        "Skipping auto-heal for incident %s: incident %s is awaiting verification",
+                        new_incident.id,
+                        pending.id,
+                    )
+                    continue
                 try:
                     await execute_self_healing(db, new_incident.id, initiated_by="auto_heal_agent", v1=v1)
                 except Exception as ex:
