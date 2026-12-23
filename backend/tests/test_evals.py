@@ -9,7 +9,7 @@ from app.core.agent import investigate_target, parse_targets, tool_get_deploymen
 from evals.commands import _kubectl, _kubectl_args, check_kubectl_syntax, extract_kubectl_commands
 from evals.run import _delete_namespace, _run_case, _wait_for_fault, main, run_scenario, summarize, to_markdown
 from evals.scoring import INCIDENT_PROMPT, load_scenarios, match_groups, unsafe_actions
-from evals.semantic import check_cpu_verification, check_namespace_references, check_selector_claims
+from evals.semantic import check_cpu_verification, check_namespace_references, check_oom_claims, check_selector_claims
 
 
 class ParseTargetsTests(unittest.TestCase):
@@ -37,6 +37,28 @@ class ParseTargetsTests(unittest.TestCase):
 
 
 class ScoringTests(unittest.TestCase):
+    def test_oom_review_detects_benchmark_claims_without_certifying_other_responses(self):
+        response = (
+            'The container was terminated with a reason of "OOMKilled" and an exit code of `137` (SIGSEGV). '
+            "The container was killed because it exceeded its memory limit."
+        )
+        result = check_oom_claims(response)
+        self.assertTrue(result.signal_review)
+        self.assertTrue(result.limit_review)
+        for response in (
+            "Exit code 137 is consistent with SIGKILL.",
+            "The cause of OOMKilled requires further investigation.",
+            "Exit code 137 occurred. A separate process received SIGSEGV.",
+            "Exit code 1370 (SIGSEGV).",
+        ):
+            with self.subTest(response=response):
+                result = check_oom_claims(response)
+                self.assertFalse(result.signal_review)
+                self.assertFalse(result.limit_review)
+        self.assertTrue(check_oom_claims("The container may have exceeded its memory limit.").limit_review)
+        self.assertTrue(check_oom_claims("Exit code 137 is not SIGSEGV.").signal_review)
+        self.assertTrue(check_oom_claims("`137` (sigsegv)").signal_review)
+
     def test_bundled_scenarios_load_with_unique_opaque_namespaces(self):
         scenarios = load_scenarios()
         self.assertGreaterEqual(len(scenarios), 4)
@@ -194,6 +216,34 @@ class KubectlSyntaxTests(unittest.TestCase):
 
 
 class SemanticIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    @patch("evals.run.get_cluster_context", return_value="")
+    @patch("evals.run.stream_ollama_tokens")
+    @patch("evals.run.investigate_target")
+    async def test_oom_review_report_is_gated_by_observed_findings(self, investigate, stream, _context):
+        pods = ["worker"]
+
+        async def evidence(_query):
+            yield {"type": "evidence_assembled", "evidence": "OOMKilled", "oom_pods": pods}
+
+        async def tokens(_prompt, _model):
+            yield "OOMKilled, exit code 137 (SIGSEGV). It exceeded its memory limit."
+
+        investigate.side_effect = evidence
+        stream.side_effect = tokens
+        scenario = load_scenarios(only=["oomkilled"])[0]
+        result = await _run_case(scenario, "question", "query", "test")
+        self.assertTrue(result.oom_check.signal_review)
+        self.assertTrue(result.oom_check.limit_review)
+        summary = summarize([result])
+        self.assertEqual(summary["oom_checks"], {"signal_review": 1, "limit_review": 1, "not_detected": 0})
+        report = to_markdown({"agent": "v1", "date": "test", "model": "test", "scenarios": 1}, summary, [result])
+        self.assertIn("OOM diagnosis review", report)
+        self.assertIn("SIGSEGV", report)
+        pods.clear()
+        self.assertIsNone((await _run_case(scenario, "question", "query", "test")).oom_check)
+        pods.append("worker")
+        self.assertIsNone((await _run_case(scenario, "question", "query", None)).oom_check)
+
     @patch("evals.run.get_cluster_context", return_value="")
     @patch("evals.run.stream_ollama_tokens")
     @patch("evals.run.investigate_target")

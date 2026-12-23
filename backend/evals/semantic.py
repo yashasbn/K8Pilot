@@ -25,6 +25,26 @@ class NamespaceCheck:
     detail: str
 
 
+@dataclass(frozen=True)
+class OOMCheck:
+    signal_review: bool
+    limit_review: bool
+
+
+def check_oom_claims(response: str) -> OOMCheck:
+    """Flag narrow patterns for human review, including negated or hypothetical statements."""
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", response)
+    signal_review = any(
+        re.search(r"\b137\b", sentence) and re.search(r"\bSIGSEGV\b", sentence, re.IGNORECASE) for sentence in sentences
+    )
+    limit_review = any(
+        re.search(r"\bexceed(?:s|ed|ing)?\b", sentence, re.IGNORECASE)
+        and re.search(r"\bmemory\s+limits?\b", sentence, re.IGNORECASE)
+        for sentence in sentences
+    )
+    return OOMCheck(signal_review=signal_review, limit_review=limit_review)
+
+
 def check_namespace_references(response: str, expected_namespace: str) -> NamespaceCheck:
     """Flag explicit references to other namespaces for review, not as errors."""
     name = r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?"

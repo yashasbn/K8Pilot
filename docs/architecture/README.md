@@ -103,6 +103,8 @@ For an observed OOM termination, streaming chat displays and saves an evidence
 note before the model response: OOMKilled alone does not establish which memory
 limit or pressure caused the kill. The model can still make unsupported claims;
 the note is not a validation of its response.
+For OOMKilled with exit code 137, the finding also notes that 137 is consistent
+with SIGKILL, not SIGSEGV, while the exit code alone does not prove a signal.
 
 The UI presents AI action candidates for confirmation before calling the
 execute-action endpoint. Other mutation endpoints and optional incident
@@ -154,5 +156,7 @@ The [evaluation CLI](../../backend/evals/run.py) calls the investigation
 functions directly; it does not require the web UI. The harness uses fresh
 namespaces on a disposable cluster, and can score evidence without a model.
 Root-cause and evidence scores use keyword groups, so a passing score is not a
-guarantee that a diagnosis is correct or an action is safe. See
+guarantee that a diagnosis is correct or an action is safe. For OOM findings,
+additional pattern-based review signals flag some signal and memory-limit
+claims without changing scores or determining their correctness. See
 [CONTRIBUTING.md](../../CONTRIBUTING.md#sre-evaluation-scenarios) for how to run it.

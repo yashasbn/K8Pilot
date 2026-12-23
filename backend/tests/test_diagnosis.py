@@ -62,6 +62,8 @@ class ResourceEvidenceTests(unittest.TestCase):
         self.assertIn("does not establish whether", finding["caveat"])
         self.assertIn("may differ from the limit", finding["caveat"])
         self.assertIn("kubectl top shows only current usage", finding["caveat"])
+        self.assertIn("137 is consistent with SIGKILL (signal 9), not SIGSEGV (signal 11)", finding["caveat"])
+        self.assertIn("exit code alone does not prove", finding["caveat"])
         self.assertEqual(
             finding["verify"],
             ["kubectl describe pod batch -n default", "kubectl logs batch -n default -c jobs --previous"],
@@ -81,6 +83,9 @@ class ResourceEvidenceTests(unittest.TestCase):
         self.assertIn("broader memory pressure", finding["caveat"])
         self.assertIn("may differ from the limit", finding["caveat"])
         self.assertEqual(finding["verify"][1], "kubectl logs batch -n default -c jobs")
+        jobs.state.terminated.exit_code = 42
+        (finding,) = tool_get_pod_status("batch")["findings"]
+        self.assertNotIn("SIGKILL", finding["caveat"])
 
     def test_unscheduled_pod_has_requests_even_without_container_statuses(self, get_client, _available):
         condition = client.V1PodCondition(
