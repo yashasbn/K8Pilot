@@ -347,8 +347,8 @@ flowchart TD
     UpdateIncident --> IncTable
     CreateIncident --> IncTable
 
-    IncTable -->|No supported controller| ReviewPod
-    IncTable -->|Supported controller| ModeCheck
+    IncTable -->|Protected namespace or no supported controller| ReviewPod
+    IncTable -->|Unprotected namespace and supported controller| ModeCheck
     ModeCheck -->|Execute| ActionPicker
     ActionPicker -->|Deployment| RolloutDep
     ActionPicker -->|StatefulSet or DaemonSet| RolloutSTS

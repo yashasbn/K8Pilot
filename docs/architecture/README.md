@@ -127,7 +127,8 @@ flowchart LR
     UI["Incidents UI"] --> API["Incidents API"]
     API -->|"read incidents"| Incidents
     API -->|"manual healing request"| Heal["Self-healing handler"]
-    Scan -. "auto-healing enabled" .-> Heal
+    Scan -. "auto-healing enabled and eligible" .-> Heal
+    Heal -->|"protected namespace"| Review["Review only"]
     Heal -->|"restart or delete pod"| K8s
     Scan -->|"verify pending restarts"| K8s
     Scan -. "verified recovery" .-> Hook
@@ -137,6 +138,14 @@ Auto-healing is disabled by default. When enabled, eligible detected incidents
 can trigger the self-healing handler; an operator can also request healing
 manually. See the [monitor](../../backend/app/core/monitor.py) and
 [incident routes](../../backend/app/api/incidents.py).
+
+In `kube-system`, `kube-public`, and `kube-node-lease`, scans still detect
+failures, send notifications and verify previously requested rollouts. Open
+incidents require manual review (`review_namespace`) and have no action
+payload. Listing and healing recheck the stored incident namespace, so even
+older incidents are protected before the next scan. The incident healing
+endpoint returns HTTP 409 regardless of the initiator. This rule does not
+cover separate operator or AI actions. `default` is not protected.
 
 The monitor only considers controlling owner references with a name and UID.
 Standalone pods, Job pods, and pods without a supported controller stay open

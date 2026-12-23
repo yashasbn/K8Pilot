@@ -143,7 +143,7 @@ main
      - Resolves top-level owner references (Deployment, StatefulSet, DaemonSet, Job, or standalone Pod).
      - Intelligent deduplication: prevents database spam by tracking and updating existing open incidents with last-seen timestamps and state changes.
   2. **Self-Healing Remediation Engine (`backend/app/api/incidents.py`)**:
-     - Automated and 1-click self-healing: supports rolling restarts for Deployments, StatefulSets and DaemonSets, and guarded deletion of controller-managed pods. Pods without a supported controller require manual review.
+     - Automated and 1-click self-healing: supports rolling restarts for Deployments, StatefulSets and DaemonSets, and guarded deletion of controller-managed pods. Incidents in protected system namespaces and pods without a supported controller require manual review.
      - Autonomous Auto-Heal Agent mode: toggleable dynamic setting to automatically remediate known recoverable failures immediately upon detection.
      - Integrated mutation audit logging: records all self-healing actions into PostgreSQL `AuditLog` with before/after state and initiator tags.
   3. **Incident Command Center UI (`/incidents`)**:

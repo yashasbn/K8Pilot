@@ -12,6 +12,7 @@ from app.core.database import get_db
 from app.core.monitor import (
     ClusterHealConflict,
     ClusterScanError,
+    effective_incident_details,
     execute_self_healing,
     monitor_settings,
     scan_cluster_for_anomalies,
@@ -64,7 +65,7 @@ async def list_incidents(
             "namespace": inc.namespace,
             "severity": inc.severity,
             "source": inc.source,
-            "details": inc.details,
+            "details": effective_incident_details(inc),
             "status": inc.status,
             "created_at": inc.created_at.isoformat() if inc.created_at else None,
         }
