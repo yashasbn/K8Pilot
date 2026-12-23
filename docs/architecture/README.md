@@ -136,9 +136,15 @@ can trigger the self-healing handler; an operator can also request healing
 manually. See the [monitor](../../backend/app/core/monitor.py) and
 [incident routes](../../backend/app/api/incidents.py).
 An accepted restart or pod deletion leaves its incident open and records the
-remediation request; it does not prove recovery. The operator must verify
-recovery before dismissing the incident. Automatic recovery verification and
-rollback are not yet implemented.
+remediation request; it does not prove recovery. While that incident is open,
+the monitor still reports new failures but skips further automatic actions for
+the same cluster, namespace, workload kind and name, even if the pod UID or
+failure reason changes. ReplicaSets are grouped by the inferred Deployment
+name (without the template hash); standalone pods are grouped by name. This
+conservative check can also pause automation for a recreated workload of the
+same name. Manual remediation remains available. Verify recovery before
+dismissing the incident. Automatic recovery verification and rollback are not
+yet implemented.
 
 ## Evaluation harness
 
