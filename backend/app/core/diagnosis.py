@@ -101,6 +101,11 @@ def _oom_finding(
         "OOMKilled does not establish whether the container memory limit or broader memory pressure caused "
         "the kill. The current memory limit may differ from the limit at the time of a previous termination."
     )
+    if terminated.exit_code == 137:
+        caveat += (
+            " Exit code 137 is consistent with SIGKILL (signal 9), not SIGSEGV (signal 11); "
+            "the exit code alone does not prove which signal occurred."
+        )
     logs = ["logs", pod, "-n", namespace, "-c", status.name]
     return {
         "kind": "oom_killed",

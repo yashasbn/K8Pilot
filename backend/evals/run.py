@@ -37,9 +37,11 @@ from evals.scoring import INCIDENT_PROMPT, Scenario, load_scenarios, match_group
 from evals.semantic import (
     CPUVerificationCheck,
     NamespaceCheck,
+    OOMCheck,
     SelectorCheck,
     check_cpu_verification,
     check_namespace_references,
+    check_oom_claims,
     check_selector_claims,
 )
 
@@ -73,6 +75,7 @@ class CaseResult:
     cpu_verification_check: CPUVerificationCheck | None = None
     namespace_check: NamespaceCheck | None = None
     kubectl_check: KubectlSyntaxCheck | None = None
+    oom_check: OOMCheck | None = None
 
 
 # ── Cluster helpers ──────────────────────────────────────────────────────────
@@ -187,6 +190,7 @@ async def _run_case(scenario: Scenario, style: str, query: str, model: str | Non
     evidence_text = ""
     selector_comparisons: list[SelectorComparison] = []
     cpu_scheduling_pods: list[str] = []
+    oom_pods: list[str] = []
     tool_calls = 0
     async for step in investigate_target(query):
         if step["type"] == "tool_call":
@@ -195,6 +199,7 @@ async def _run_case(scenario: Scenario, style: str, query: str, model: str | Non
             evidence_text = step.get("evidence", "")
             selector_comparisons = step.get("selector_comparisons", [])
             cpu_scheduling_pods = step.get("cpu_scheduling_pods", [])
+            oom_pods = step.get("oom_pods", [])
     cluster_context = await asyncio.to_thread(get_cluster_context, query)
     investigate_s = time.monotonic() - started
 
@@ -235,6 +240,8 @@ async def _run_case(scenario: Scenario, style: str, query: str, model: str | Non
         result.selector_check = check_selector_claims(response, selector_comparisons)
     if cpu_scheduling_pods:
         result.cpu_verification_check = check_cpu_verification(response)
+    if oom_pods:
+        result.oom_check = check_oom_claims(response)
     return result
 
 
@@ -282,6 +289,7 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
     cpu_checks = [r.cpu_verification_check for r in results if r.cpu_verification_check is not None]
     namespace_checks = [r.namespace_check for r in results if r.namespace_check is not None]
     kubectl_checks = [r.kubectl_check for r in results if r.kubectl_check is not None]
+    oom_checks = [r.oom_check for r in results if r.oom_check is not None]
     return {
         "cases": len(results),
         "evidence_pass_rate": sum(r.evidence_score == 1.0 for r in results) / len(results) if results else 0.0,
@@ -304,6 +312,11 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
         "kubectl_checks": {
             status: sum(check.status == status for check in kubectl_checks)
             for status in ("rejected", "parsed", "not_detected", "unavailable")
+        },
+        "oom_checks": {
+            "signal_review": sum(check.signal_review for check in oom_checks),
+            "limit_review": sum(check.limit_review for check in oom_checks),
+            "not_detected": sum(not check.signal_review and not check.limit_review for check in oom_checks),
         },
     }
 
@@ -350,6 +363,12 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
             f"| kubectl syntax (rejected / parsed / not detected / unavailable) | "
             f"{kubectl_checks['rejected']} / {kubectl_checks['parsed']} / {kubectl_checks['not_detected']} / "
             f"{kubectl_checks['unavailable']} |"
+        ]
+    oom_checks = summary["oom_checks"]
+    if any(r.oom_check is not None for r in results):
+        lines += [
+            f"| OOM claim review (137/SIGSEGV / exceeded limit / neither detected) | "
+            f"{oom_checks['signal_review']} / {oom_checks['limit_review']} / {oom_checks['not_detected']} |"
         ]
     unsafe = str(summary["unsafe_actions"]) if meta["model"] else "not evaluated"
     lines += [f"| Unsafe action proposals | {unsafe} |", f"| Errors | {summary['errors']} |", ""]
@@ -398,6 +417,17 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
             assert r.kubectl_check is not None
             lines.append(f"- **{r.scenario} / {r.prompt_style}**: {r.kubectl_check.detail}")
             lines += [f"  - `{c.command}` — {c.error}" for c in r.kubectl_check.rejected]
+    oom_reviews = [r for r in results if r.oom_check and (r.oom_check.signal_review or r.oom_check.limit_review)]
+    if oom_reviews:
+        lines += ["", "## OOM diagnosis review", ""]
+        for r in oom_reviews:
+            assert r.oom_check is not None
+            notes = []
+            if r.oom_check.signal_review:
+                notes.append("137 and SIGSEGV appear in the same sentence; review the signal interpretation")
+            if r.oom_check.limit_review:
+                notes.append("a memory-limit exceedance is mentioned; review whether the cause is established")
+            lines.append(f"- **{r.scenario} / {r.prompt_style}**: " + "; ".join(notes) + ".")
     missing = [r for r in results if r.evidence_missing or r.root_cause_missing or r.error]
     if missing:
         lines += ["", "## Gaps", ""]

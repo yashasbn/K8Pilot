@@ -83,6 +83,13 @@ useful alongside scheduling evidence, but do not establish available requested
 capacity. A missing match is not a pass and alternative commands are not
 analyzed. This signal also leaves the keyword scores and exit status unchanged.
 
+When an inspected Pod has an OOMKilled finding, LLM scorecards flag sentences
+that mention both exit code 137 and SIGSEGV, or both exceeding and a memory
+limit. Review these in context: negations, hypotheticals, and examples can be
+flagged, and neither a missing match nor an OOMKilled reason proves a cause.
+This narrow pattern check can miss other wording; counts may overlap, and it
+does not change keyword scores or CI exit status.
+
 LLM scorecards also flag explicit references to a namespace other than the
 scenario namespace for review, including quoted namespace names and namespace
 flags on `kubectl` commands. A reference can be appropriate, and absence of a
