@@ -184,7 +184,7 @@ export default function Incidents() {
                 ? 'bg-purple-600/20 text-purple-300 border-purple-500/40 hover:bg-purple-600/30'
                 : 'bg-gray-900 text-gray-400 border-gray-800 hover:text-gray-200'
             }`}
-            title="When enabled, K8Pilot autonomously remediates known issues (e.g. restarts CrashLoopBackOff pods)"
+            title="Automatically restart eligible workloads or delete failed pods with a supported controller"
           >
             <Zap
               size={14}
@@ -392,6 +392,7 @@ export default function Incidents() {
             const isCritical = inc.severity === 'critical'
             const isOpen = inc.status === 'open'
             const details = inc.details || {}
+            const reviewOnly = details.recommended_action === 'review_pod'
             const isHealPending = healMutation.isPending && healMutation.variables === inc.id
             const isDismissPending = dismissMutation.isPending && dismissMutation.variables === inc.id
 
@@ -469,6 +470,12 @@ export default function Incidents() {
                       </p>
                     )}
 
+                    {isOpen && reviewOnly && (
+                      <div className="text-xs text-amber-400 font-medium">
+                        Review this pod manually. No supported replacement controller was found, so deletion could be permanent.
+                      </div>
+                    )}
+
                     {isOpen && details.remediation_requested_at && (
                       <div className="text-xs text-amber-400 font-medium">
                         Remediation requested: {details.remediation_message}.{' '}
@@ -506,7 +513,7 @@ export default function Incidents() {
                   {/* Right: Actions */}
                   <div className="flex flex-wrap lg:flex-col items-center lg:items-end gap-2 shrink-0">
                     {/* Auto-Heal Action */}
-                    {isOpen && (
+                    {isOpen && !reviewOnly && (
                       <button
                         onClick={() => {
                           if (confirm(`Run remediation for incident #${inc.id} in namespace '${inc.namespace}'? This may restart a workload or delete a pod.`)) {
@@ -515,7 +522,7 @@ export default function Incidents() {
                         }}
                         disabled={isHealPending}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-blue-600 hover:from-purple-500 hover:to-blue-500 text-white text-xs font-semibold shadow-md shadow-purple-600/20 transition disabled:opacity-50"
-                        title="Execute automated remediation (e.g. rolling restart or recreate pod)"
+                        title="Request a workload restart or pod deletion"
                       >
                         <Wrench size={13} className={isHealPending ? 'animate-spin' : ''} />
                         <span>{isHealPending ? 'Healing...' : 'Auto-Heal'}</span>

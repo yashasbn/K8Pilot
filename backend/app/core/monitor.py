@@ -24,6 +24,7 @@ logger = logging.getLogger("k8pilot.monitor")
 
 _RESTART_ANNOTATION = "kubectl.kubernetes.io/restartedAt"
 _MIN_READY_SECONDS = 30
+_AUTO_HEAL_AGENT = "auto_heal_agent"
 
 # In-memory settings for background monitor
 monitor_settings = {
@@ -95,6 +96,46 @@ def _controller_ref(metadata: client.V1ObjectMeta) -> dict[str, str] | None:
     return None
 
 
+def _has_replacement_controller(details: dict[str, Any]) -> bool:
+    controller = details.get("controller") or {}
+    return bool(
+        controller.get("kind") in ("ReplicaSet", "StatefulSet", "DaemonSet", "ReplicationController")
+        and controller.get("name")
+        and controller.get("uid")
+    )
+
+
+def _automatic_delete_preconditions(
+    v1: client.CoreV1Api, namespace: str, details: dict[str, Any]
+) -> client.V1Preconditions:
+    if not _has_replacement_controller(details) or not details.get("pod_resource_version"):
+        raise ClusterHealConflict("Automatic pod deletion requires a verified replacement controller and pod version.")
+
+    controller = details["controller"]
+    kind = controller["kind"]
+    if kind == "ReplicationController":
+        read_owner = v1.read_namespaced_replication_controller
+    else:
+        apps = client.AppsV1Api(v1.api_client)
+        read_owner = {
+            "ReplicaSet": apps.read_namespaced_replica_set,
+            "StatefulSet": apps.read_namespaced_stateful_set,
+            "DaemonSet": apps.read_namespaced_daemon_set,
+        }[kind]
+    owner = read_owner(name=controller["name"], namespace=namespace, _request_timeout=(3, 10))
+    if not owner.metadata or owner.metadata.uid != controller["uid"] or owner.metadata.deletion_timestamp:
+        raise ClusterHealConflict("The pod's replacement controller changed or is being deleted.")
+    if kind == "DaemonSet":
+        desired = owner.status and owner.status.desired_number_scheduled
+    else:
+        desired = owner.spec and owner.spec.replicas
+    if desired is None or desired <= 0:
+        raise ClusterHealConflict("The pod's controller is not requesting any replicas.")
+
+    # A pod can lose its owner without changing UID. Reject any change since the scan.
+    return client.V1Preconditions(uid=details["pod_uid"], resource_version=details["pod_resource_version"])
+
+
 def _deployment_owner(apps: client.AppsV1Api, namespace: str, controller: dict[str, str]) -> dict[str, str]:
     replica_set = apps.read_namespaced_replica_set(
         name=controller["name"], namespace=namespace, _request_timeout=(3, 10)
@@ -114,17 +155,16 @@ def _remediation_scope(details: dict[str, Any]) -> tuple[str, str]:
     return kind, name
 
 
-def _extract_workload_owner(pod) -> dict[str, str]:
+def _extract_workload_owner(pod_name: str, controller: dict[str, str] | None) -> dict[str, str]:
     """Find the top-level workload owner for a pod (Deployment, StatefulSet, DaemonSet, Job, or Pod)."""
-    owner_refs = pod.metadata.owner_references or []
-    for ref in owner_refs:
-        kind = ref.kind
-        name = ref.name
+    if controller and controller["name"]:
+        kind = controller["kind"]
+        name = controller["name"]
         if kind == "ReplicaSet":
             return {"kind": "Deployment", "name": _deployment_name(name)}
         if kind in ("StatefulSet", "DaemonSet", "Job"):
             return {"kind": kind, "name": name}
-    return {"kind": "Pod", "name": pod.metadata.name}
+    return {"kind": "Pod", "name": pod_name}
 
 
 def _rollout_ready(
@@ -295,12 +335,14 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
     for pod in pods:
         ns = pod.metadata.namespace
         pod_name = pod.metadata.name
-        owner = _extract_workload_owner(pod)
+        controller = _controller_ref(pod.metadata)
+        owner = _extract_workload_owner(pod_name, controller)
         pod_identities[ns, pod_name] = {
             "pod_uid": pod.metadata.uid,
-            "controller": _controller_ref(pod.metadata),
+            "pod_resource_version": pod.metadata.resource_version,
+            "controller": controller,
         }
-        if pod_identities[ns, pod_name]["controller"]:
+        if controller:
             scope = _remediation_scope(pod_identities[ns, pod_name])
             rollout_pods.setdefault((ns, *scope), []).append(pod)
         phase = pod.status.phase or "Unknown"
@@ -458,6 +500,11 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
             # A successful heal commits mid-scan, releasing this transaction lock.
             await db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"k8pilot:scan:{cluster_id}"))))
 
+        # Even image-review incidents can carry a restart payload that falls back to deletion.
+        if not _has_replacement_controller(identity):
+            item.update(recommended_action="review_pod", action_payload={})
+            auto_heal = False
+
         # Deduplicate by pod and reason, but guard automatic actions across the workload.
         stmt = (
             select(ClusterIncident)
@@ -493,6 +540,8 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
                     "message": item["message"],
                 }
             )
+            if item["recommended_action"] == "review_pod":
+                current_details.update(recommended_action="review_pod", action_payload={})
             existing.details = current_details
         else:
             # Create new incident record
@@ -540,7 +589,7 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
                     )
                     continue
                 try:
-                    await execute_self_healing(db, new_incident.id, initiated_by="auto_heal_agent", v1=v1)
+                    await execute_self_healing(db, new_incident.id, initiated_by=_AUTO_HEAL_AGENT, v1=v1)
                 except Exception as ex:
                     logger.error(f"Auto-heal failed for incident {new_incident.id}: {ex}")
 
@@ -581,6 +630,8 @@ async def execute_self_healing(
         raise ClusterHealConflict("Only open incidents can be healed.")
 
     details = dict(incident.details or {})
+    if details.get("recommended_action") == "review_pod":
+        raise ClusterHealConflict("No supported replacement controller. Review the pod instead of auto-healing it.")
     action_payload = details.get("action_payload") or {}
     action = action_payload.get("action") or details.get("recommended_action") or "restart"
     target_kind = (action_payload.get("kind") or details.get("resource_kind") or "Pod").capitalize()
@@ -635,12 +686,16 @@ async def execute_self_healing(
 
         elif action in ("restart", "delete_pod"):
             pod_to_del = details["pod_name"]
+            if initiated_by == _AUTO_HEAL_AGENT:
+                preconditions = await asyncio.to_thread(_automatic_delete_preconditions, v1, namespace, details)
+            else:
+                preconditions = client.V1Preconditions(uid=details["pod_uid"])
             await asyncio.to_thread(
                 v1.delete_namespaced_pod,
                 name=pod_to_del,
                 namespace=namespace,
                 _request_timeout=(3, 10),
-                body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=details["pod_uid"])),
+                body=client.V1DeleteOptions(preconditions=preconditions),
             )
             heal_message = f"Deleted failed Pod '{pod_to_del}' in namespace '{namespace}'"
             success = True
