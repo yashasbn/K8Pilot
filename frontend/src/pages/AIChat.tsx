@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import MarkdownRenderer from '../components/MarkdownRenderer'
+import NamespaceDeletionCard from '../components/NamespaceDeletionCard'
 import {
   Send,
   ChevronDown,
@@ -171,6 +172,7 @@ export default function AIChat() {
   const loadSession = async (sessionId: string) => {
     try {
       setLoading(true)
+      setMessages([])
       setActiveSessionId(sessionId)
       localStorage.setItem(ACTIVE_SESSION_STORAGE, sessionId)
       const resp = await axios.get(`/api/ai/sessions/${sessionId}`)
@@ -448,7 +450,7 @@ export default function AIChat() {
     }
   }
 
-  const executeAction = async (msgIndex: number, action: PendingAction, approved: boolean) => {
+  const executeAction = async (msgIndex: number, action: PendingAction, approved: boolean, typedName?: string) => {
     // Remove pending actions from this message regardless of approve/deny
     setMessages(prev => prev.map((m, i) => i === msgIndex ? { ...m, pendingActions: undefined } : m))
 
@@ -457,15 +459,21 @@ export default function AIChat() {
       return
     }
 
+    const pending: Message = { role: 'assistant', content: `Requesting \`${action.action}\`...` }
+    setMessages(prev => [...prev, pending])
+    let content: string
     try {
-      const resp = await axios.post('/api/ai/execute-action', action)
+      const resp = typedName === undefined
+        ? await axios.post('/api/ai/execute-action', action)
+        : await axios.post('/api/ai/execute-action', action, { headers: { 'X-Confirm-Namespace': typedName } })
       const status = resp.data.status === 'success' ? '✅' : '⚠️'
-      setMessages(prev => [...prev, { role: 'assistant', content: `${status} ${resp.data.message}` }])
+      content = `${status} ${resp.data.message}`
     } catch (err: unknown) {
       let errMsg = 'Action failed.'
       if (axios.isAxiosError(err) && err.response?.data?.detail) errMsg = err.response.data.detail
-      setMessages(prev => [...prev, { role: 'assistant', content: `❌ Error: ${errMsg}` }])
+      content = `❌ Error: ${errMsg}`
     }
+    setMessages(prev => prev.map(m => m === pending ? { ...m, content } : m))
   }
 
   const startDownload = async (modelName: string) => {
@@ -1015,12 +1023,27 @@ export default function AIChat() {
 
                   <div className="space-y-3">
                     {msg.pendingActions.map((act, actIdx) => {
-                      const isDestructive = ['delete_pod', 'delete_namespace'].includes(act.action) || 
-                                           (act.action === 'scale' && act.replicas === 0);
+                      if (act.action === 'delete_namespace') {
+                        return (
+                          <NamespaceDeletionCard
+                            key={`${activeSessionId}:${actIdx}:${act.name}`}
+                            name={act.name}
+                            namespace={act.namespace}
+                            onDeny={() => executeAction(i, act, false)}
+                            onConfirm={(preview, typedName) => executeAction(i, {
+                              action: 'delete_namespace',
+                              name: preview.name,
+                              namespace_uid: preview.uid,
+                              cluster_id: preview.cluster_id,
+                            }, true, typedName)}
+                          />
+                        )
+                      }
+                      const isDestructive = act.action === 'delete_pod' || (act.action === 'scale' && act.replicas === 0)
                       
                       let ActionIcon = ShieldAlert;
                       if (act.action === 'create') ActionIcon = Plus;
-                      else if (act.action === 'delete_pod' || act.action === 'delete_namespace') ActionIcon = Trash2;
+                      else if (act.action === 'delete_pod') ActionIcon = Trash2;
                       else if (act.action === 'restart') ActionIcon = RotateCcw;
                       else if (act.action === 'scale') ActionIcon = Scale;
                       else if (act.action === 'get_logs') ActionIcon = FileText;

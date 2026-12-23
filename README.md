@@ -56,6 +56,8 @@ Keep auto-healing off unless you want K8Pilot to modify workloads. The monitor s
 
 The monitor also flags standalone pods, Job pods, and pods without an identifiable supported controller for manual review. Before automatically deleting a pod, it checks the owning ReplicaSet, StatefulSet, DaemonSet, or ReplicationController and requires the scanned pod UID and resource version to match. Replacement is not guaranteed. **Delete Pod** in the Pods drawer can permanently remove a pod.
 
+**Deleting a namespace from AI chat removes all its resources and cannot be undone.** Choose **Review deletion** to read the live namespace, check the API server and namespace UID, then type the exact name and choose **Delete namespace**. A changed cluster or a recreated namespace invalidates the review. The API blocks deletion of `default`, `kube-system`, `kube-public`, and `kube-node-lease`. A successful request does not mean deletion has finished: finalizers may keep the namespace in `Terminating`.
+
 An accepted remediation leaves the incident open and pauses automatic retries for that workload, including replacement pods. New failures are still reported. After a Deployment, StatefulSet, or DaemonSet restart, a later scan can resolve the incident once it verifies the exact rollout and all replacement pods have been Ready for at least 30 seconds. Pod deletions and requests without verifiable rollout data still require manual review. Verify recovery before dismissing an incident. For older incidents without resource identities, rescan the originating cluster before attempting remediation.
 
 ## Access Points

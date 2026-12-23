@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,7 +15,7 @@ from urllib3.exceptions import HTTPError as Urllib3HTTPError
 from app.core.audit import record_audit_log
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.core.kubernetes import get_k8s_client, is_k8s_available
+from app.core.kubernetes import SYSTEM_NAMESPACES, cluster_identity, get_k8s_client, is_k8s_available
 from app.models.audit import ClusterIncident
 
 logger = logging.getLogger("k8pilot.monitor")
@@ -45,7 +43,7 @@ class ClusterHealConflict(Exception):
 
 
 def _namespace_review(namespace: str) -> dict[str, Any]:
-    if namespace in ("kube-system", "kube-public", "kube-node-lease"):
+    if namespace in SYSTEM_NAMESPACES:
         return {"recommended_action": "review_namespace", "action_payload": {}}
     return {}
 
@@ -55,12 +53,6 @@ def effective_incident_details(incident: ClusterIncident) -> dict[str, Any] | No
     if incident.status == "open" and (review := _namespace_review(incident.namespace)):
         return {**(incident.details or {}), **review}
     return incident.details
-
-
-def _cluster_identity(v1: client.CoreV1Api) -> str:
-    config = v1.api_client.configuration
-    ca = Path(config.ssl_ca_cert).read_bytes() if config.ssl_ca_cert else b""
-    return hashlib.sha256(config.host.encode() + b"\0" + ca).hexdigest()
 
 
 async def send_webhook_notification(
@@ -336,7 +328,7 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
     anomalies: list[dict[str, Any]] = []
     try:
         v1 = get_k8s_client()
-        cluster_id = _cluster_identity(v1)
+        cluster_id = cluster_identity(v1)
         response = await asyncio.to_thread(v1.list_pod_for_all_namespaces, _request_timeout=(3, 10))
         pods = response.items
     except Exception as e:
@@ -661,7 +653,7 @@ async def execute_self_healing(
         if not is_k8s_available():
             raise ClusterHealConflict("No Kubernetes cluster configured.")
         v1 = get_k8s_client()
-    if details["cluster_id"] != _cluster_identity(v1):
+    if details["cluster_id"] != cluster_identity(v1):
         raise ClusterHealConflict("Switch to the Kubernetes cluster that reported this incident.")
 
     heal_message = ""
