@@ -10,11 +10,49 @@ from pydantic import SecretStr, ValidationError
 
 from app.api.incidents import MonitorSettingsUpdate, dismiss_incident, get_monitor_settings
 from app.core.config import Settings
+from app.core.database import get_db
 from app.main import app
 from app.models.audit import ClusterIncident
 
 
 class IncidentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_system_incident_is_review_only_even_before_a_rescan(self):
+        incident = ClusterIncident(
+            id=17,
+            status="open",
+            namespace="kube-system",
+            details={
+                "cluster_id": "old-cluster",
+                "pod_uid": "pod-uid",
+                "pod_name": "agent",
+                "recommended_action": "delete_pod",
+                "action_payload": {"action": "delete_pod", "namespace": "default"},
+            },
+        )
+        result = Mock()
+        result.scalars.return_value.all.return_value = [incident]
+        result.scalar_one_or_none.return_value = incident
+        db = SimpleNamespace(execute=AsyncMock(return_value=result))
+        with (
+            patch.dict(app.dependency_overrides, {get_db: lambda: db}),
+            patch("app.main.settings", k8pilot_api_token=SecretStr("")),
+            patch("app.core.monitor.is_k8s_available", return_value=False) as cluster,
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+                listed = await api.get("/api/incidents")
+                for initiator in ("user", "auto_heal_agent"):
+                    with self.subTest(initiator=initiator):
+                        response = await api.post("/api/incidents/17/heal", json={"initiated_by": initiator})
+                        self.assertEqual(response.status_code, 409)
+                        self.assertIn("protected namespace", response.json()["detail"])
+
+        cluster.assert_not_called()
+        self.assertEqual(listed.status_code, 200)
+        details = listed.json()[0]["details"]
+        self.assertEqual(details["recommended_action"], "review_namespace")
+        self.assertEqual(details["action_payload"], {})
+        self.assertEqual(incident.details["recommended_action"], "delete_pod")
+
     async def test_dismiss_records_a_serializable_utc_timestamp(self):
         incident = ClusterIncident(id=17, status="open", details={"message": "Existing detail"})
         db = SimpleNamespace(

@@ -184,7 +184,7 @@ export default function Incidents() {
                 ? 'bg-purple-600/20 text-purple-300 border-purple-500/40 hover:bg-purple-600/30'
                 : 'bg-gray-900 text-gray-400 border-gray-800 hover:text-gray-200'
             }`}
-            title="Automatically restart eligible workloads or delete failed pods with a supported controller"
+            title="Automatically restart eligible workloads or delete managed pods outside protected namespaces"
           >
             <Zap
               size={14}
@@ -392,7 +392,8 @@ export default function Incidents() {
             const isCritical = inc.severity === 'critical'
             const isOpen = inc.status === 'open'
             const details = inc.details || {}
-            const reviewOnly = details.recommended_action === 'review_pod'
+            const protectedNamespace = details.recommended_action === 'review_namespace'
+            const reviewOnly = protectedNamespace || details.recommended_action === 'review_pod'
             const isHealPending = healMutation.isPending && healMutation.variables === inc.id
             const isDismissPending = dismissMutation.isPending && dismissMutation.variables === inc.id
 
@@ -472,7 +473,9 @@ export default function Incidents() {
 
                     {isOpen && reviewOnly && (
                       <div className="text-xs text-amber-400 font-medium">
-                        Review this pod manually. No supported replacement controller was found, so deletion could be permanent.
+                        {protectedNamespace
+                          ? 'Auto-Heal is disabled in this protected namespace. Review the incident manually.'
+                          : 'Review this pod manually. No supported replacement controller was found, so deletion could be permanent.'}
                       </div>
                     )}
 

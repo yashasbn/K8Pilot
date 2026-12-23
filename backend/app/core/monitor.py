@@ -44,6 +44,19 @@ class ClusterHealConflict(Exception):
     """The incident cannot be safely matched to a Kubernetes resource."""
 
 
+def _namespace_review(namespace: str) -> dict[str, Any]:
+    if namespace in ("kube-system", "kube-public", "kube-node-lease"):
+        return {"recommended_action": "review_namespace", "action_payload": {}}
+    return {}
+
+
+def effective_incident_details(incident: ClusterIncident) -> dict[str, Any] | None:
+    """Apply namespace protection to older open incidents even before a rescan."""
+    if incident.status == "open" and (review := _namespace_review(incident.namespace)):
+        return {**(incident.details or {}), **review}
+    return incident.details
+
+
 def _cluster_identity(v1: client.CoreV1Api) -> str:
     config = v1.api_client.configuration
     ca = Path(config.ssl_ca_cert).read_bytes() if config.ssl_ca_cert else b""
@@ -500,9 +513,12 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
             # A successful heal commits mid-scan, releasing this transaction lock.
             await db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"k8pilot:scan:{cluster_id}"))))
 
+        review = _namespace_review(item["namespace"])
         # Even image-review incidents can carry a restart payload that falls back to deletion.
-        if not _has_replacement_controller(identity):
-            item.update(recommended_action="review_pod", action_payload={})
+        if not review and not _has_replacement_controller(identity):
+            review = {"recommended_action": "review_pod", "action_payload": {}}
+        if review:
+            item.update(review)
             auto_heal = False
 
         # Deduplicate by pod and reason, but guard automatic actions across the workload.
@@ -538,10 +554,9 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
                     "last_seen": datetime.now(UTC).isoformat(),
                     "restarts": item["restarts"],
                     "message": item["message"],
+                    **review,
                 }
             )
-            if item["recommended_action"] == "review_pod":
-                current_details.update(recommended_action="review_pod", action_payload={})
             existing.details = current_details
         else:
             # Create new incident record
@@ -629,7 +644,9 @@ async def execute_self_healing(
     if incident.status != "open":
         raise ClusterHealConflict("Only open incidents can be healed.")
 
-    details = dict(incident.details or {})
+    details = dict(effective_incident_details(incident) or {})
+    if details.get("recommended_action") == "review_namespace":
+        raise ClusterHealConflict(f"Auto-Heal is disabled in protected namespace '{incident.namespace}'.")
     if details.get("recommended_action") == "review_pod":
         raise ClusterHealConflict("No supported replacement controller. Review the pod instead of auto-healing it.")
     action_payload = details.get("action_payload") or {}

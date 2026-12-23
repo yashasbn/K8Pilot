@@ -24,13 +24,13 @@ describe('incident remediation', () => {
     remediation_message: 'Triggered rolling restart',
   }
 
-  function renderIncidents(details: IncidentItem['details'] = pendingRequest) {
+  function renderIncidents(details: IncidentItem['details'] = pendingRequest, namespace = 'shop') {
     mockedAxios.get.mockImplementation(async (url) => {
       if (String(url).startsWith('/api/incidents?')) {
         return { data: [{
           id: 17,
           title: 'CrashLoopBackOff: worker',
-          namespace: 'shop',
+          namespace,
           severity: 'critical',
           status: 'open',
           details,
@@ -62,6 +62,17 @@ describe('incident remediation', () => {
     renderIncidents({ recommended_action: 'review_pod' })
 
     expect(await screen.findByText(/no supported replacement controller/i)).toHaveTextContent(/permanent/i)
+    expect(screen.queryByRole('button', { name: 'Auto-Heal' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Diagnose with AI' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
+  })
+
+  it('explains namespace protection without hiding previous remediation requests', async () => {
+    renderIncidents({ ...pendingRequest, recommended_action: 'review_namespace' }, 'kube-system')
+
+    expect(await screen.findByText(/protected namespace/i)).toHaveTextContent(/auto-heal is disabled/i)
+    expect(screen.getByText(/verify recovery before dismissing/i)).toBeInTheDocument()
+    expect(screen.queryByText(/no supported replacement controller/i)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Auto-Heal' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Diagnose with AI' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
