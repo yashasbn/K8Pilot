@@ -474,25 +474,24 @@ async def execute_self_healing(
     )
 
     if success:
-        details["healed_at"] = datetime.now(UTC).isoformat()
-        details["healed_by"] = initiated_by
-        details["resolution_note"] = heal_message
+        details["remediation_requested_at"] = datetime.now(UTC).isoformat()
+        details["remediation_requested_by"] = initiated_by
+        details["remediation_message"] = heal_message
         incident.details = details
-        incident.status = "resolved"
         await db.commit()
 
         await send_webhook_notification(
-            title=f"Auto-Healed: {incident.title}",
-            message=heal_message,
-            severity="resolved",
+            title=f"Remediation requested: {incident.title}",
+            message=f"{heal_message}. Verify recovery before dismissing the incident.",
+            severity="warning",
             namespace=namespace,
         )
 
         return {
             "status": "success",
-            "message": heal_message,
+            "message": f"{heal_message}. Verify recovery before dismissing the incident.",
             "incident_id": incident_id,
-            "resolved": True,
+            "resolved": False,
         }
     else:
         await db.commit()

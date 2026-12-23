@@ -135,6 +135,10 @@ Auto-healing is disabled by default. When enabled, eligible detected incidents
 can trigger the self-healing handler; an operator can also request healing
 manually. See the [monitor](../../backend/app/core/monitor.py) and
 [incident routes](../../backend/app/api/incidents.py).
+An accepted restart or pod deletion leaves its incident open and records the
+remediation request; it does not prove recovery. The operator must verify
+recovery before dismissing the incident. Automatic recovery verification and
+rollback are not yet implemented.
 
 ## Evaluation harness
 

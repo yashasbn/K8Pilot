@@ -88,20 +88,92 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             await execute_self_healing(db, 17, v1=source)
         source.delete_namespaced_pod.assert_not_called()
 
-    async def test_pod_deletion_is_guarded_by_the_recorded_uid(self):
+    async def test_accepted_pod_deletion_stays_open_until_manually_reviewed(self):
         source = kube_client()
         db, incident = self._heal_db(source)
         with (
-            patch("app.core.monitor.record_audit_log", new_callable=AsyncMock),
-            patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock),
+            patch("app.core.monitor.record_audit_log", new_callable=AsyncMock) as audit,
+            patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock) as webhook,
         ):
             result = await execute_self_healing(db, 17, v1=source)
 
         kwargs = source.delete_namespaced_pod.call_args.kwargs
         self.assertEqual(kwargs["name"], "test-pod")
         self.assertEqual(kwargs["body"].preconditions.uid, "pod-uid")
-        self.assertTrue(result["resolved"])
-        self.assertEqual(incident.status, "resolved")
+        self.assertFalse(result["resolved"])
+        self.assertEqual(incident.status, "open")
+        self.assertIn("verify", result["message"].lower())
+        self.assertIn("remediation_requested_at", incident.details)
+        self.assertNotIn("resolution_note", incident.details)
+        self.assertEqual(audit.await_args.kwargs["status"], "success")
+        self.assertNotEqual(webhook.await_args.kwargs["severity"], "resolved")
+
+    async def test_failed_heal_does_not_mark_incident_resolved_or_requested(self):
+        source = kube_client()
+        source.delete_namespaced_pod.side_effect = client.exceptions.ApiException(status=403, reason="Forbidden")
+        db, incident = self._heal_db(source)
+        with (
+            patch("app.core.monitor.record_audit_log", new_callable=AsyncMock) as audit,
+            patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock) as webhook,
+            self.assertRaises(RuntimeError),
+        ):
+            await execute_self_healing(db, 17, v1=source)
+        self.assertEqual(incident.status, "open")
+        self.assertNotIn("remediation_requested_at", incident.details)
+        self.assertEqual(audit.await_args.kwargs["status"], "failed")
+        webhook.assert_not_awaited()
+
+    async def test_accepted_workload_restart_also_remains_open(self):
+        source = kube_client()
+        db, incident = self._heal_db(source)
+        incident.details.update(
+            {
+                "recommended_action": "restart",
+                "resource_kind": "Deployment",
+                "resource_name": "worker",
+                "controller": {"kind": "Deployment", "name": "worker", "uid": "deployment-uid"},
+            }
+        )
+        apps = Mock()
+        with (
+            patch("app.core.monitor.client.AppsV1Api", return_value=apps),
+            patch("app.core.monitor.record_audit_log", new_callable=AsyncMock),
+            patch("app.core.monitor.send_webhook_notification", new_callable=AsyncMock),
+        ):
+            result = await execute_self_healing(db, 17, initiated_by="auto_heal_agent", v1=source)
+        self.assertEqual(apps.patch_namespaced_deployment.call_args.kwargs["body"]["metadata"]["uid"], "deployment-uid")
+        self.assertEqual(incident.status, "open")
+        self.assertFalse(result["resolved"])
+        self.assertEqual(incident.details["remediation_requested_by"], "auto_heal_agent")
+
+    async def test_scan_deduplicates_an_unverified_remediation_for_the_same_pod(self):
+        source = kube_client()
+        db, incident = self._heal_db(source)
+        incident.details.update({"reason": "CrashLoopBackOff", "remediation_requested_at": "2026-01-01T00:00:00+00:00"})
+        waiting = SimpleNamespace(reason="CrashLoopBackOff", message="still failing")
+        status = SimpleNamespace(
+            name="worker", restart_count=4, state=SimpleNamespace(waiting=waiting, terminated=None)
+        )
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(namespace="default", name="test-pod", uid="pod-uid", owner_references=[]),
+            status=SimpleNamespace(phase="Running", container_statuses=[status]),
+        )
+        source.list_pod_for_all_namespaces.return_value.items = [pod]
+        db.execute.return_value = Mock(scalars=Mock(return_value=Mock(all=Mock(return_value=[incident]))))
+        db.add = Mock()
+        with (
+            patch("app.core.monitor.is_k8s_available", return_value=True),
+            patch("app.core.monitor.get_k8s_client", return_value=source),
+            patch.dict("app.core.monitor.monitor_settings", {"auto_heal_enabled": True}),
+            patch("app.core.monitor.execute_self_healing", new_callable=AsyncMock) as heal,
+        ):
+            anomalies = await scan_cluster_for_anomalies(db)
+        self.assertEqual(len(anomalies), 1)
+        self.assertEqual(incident.status, "open")
+        self.assertEqual(incident.details["message"], "still failing")
+        self.assertIn("remediation_requested_at", incident.details)
+        db.add.assert_not_called()
+        heal.assert_not_awaited()
 
     def _heal_db(self, source):
         incident = SimpleNamespace(
