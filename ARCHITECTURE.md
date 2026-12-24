@@ -274,8 +274,10 @@ flowchart TD
 
     Class1 -->|"Direct Auto-Execution"| SafeOut["Immediate Response in UI"]:::safeOutStyle
     Class2 -->|"Blocked by Safety Barrier"| Guard["🛡️ Human-in-the-Loop Dialog"]:::guardStyle
-    Guard -->|"Operator Explicit Approval"| Exec["✅ Execute on Cluster"]:::execStyle
-    Guard -->|"Operator Denies"| Abort["⛔ Cancel & Audit Log"]:::abortStyle
+    Guard -->|"Other actions: operator approves"| Exec["✅ Execute on Cluster"]:::execStyle
+    Guard -->|"Delete Namespace"| Review["Reject built-ins, read live UID and cluster identity"]:::guardStyle
+    Review -->|"Exact typed name, same cluster, UID precondition"| Exec
+    Guard -->|"Operator Denies"| Abort["⛔ Cancel"]:::abortStyle
 
     style Class1 fill:#022c22,stroke:#059669,stroke-width:2px,color:#a7f3d0
     style Class2 fill:#2a0813,stroke:#e11d48,stroke-width:2px,color:#fecdd3

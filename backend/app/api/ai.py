@@ -3,10 +3,12 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from fastapi.responses import StreamingResponse
+from kubernetes.client import V1DeleteOptions, V1Preconditions
 from kubernetes.client.exceptions import ApiException
 from pydantic import BaseModel
 from sqlalchemy import desc, func, select
@@ -23,7 +25,7 @@ from app.core.agent import (
 from app.core.audit import record_audit_log
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.core.kubernetes import get_apps_client, get_k8s_client
+from app.core.kubernetes import SYSTEM_NAMESPACES, cluster_identity, get_apps_client, get_k8s_client
 from app.models.chat import ChatMessage, ChatSession
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -452,7 +454,7 @@ YOUR CAPABILITIES:
    When the user explicitly asks to perform an action on the cluster (or when an operational fix is necessary):
    Respond with a JSON action block wrapped in ```action ... ``` code tags:
    - {{"action": "delete_pod", "name": "<pod-name>", "namespace": "<ns>"}} — Delete a pod (triggering recreate)
-   - {{"action": "delete_namespace", "name": "<namespace>"}} — Delete a namespace
+   - {{"action": "delete_namespace", "name": "<namespace>"}} — Only if explicitly requested. Never supply confirmation.
    - {{"action": "scale", "deployment": "<name>", "namespace": "<ns>", "replicas": <n>}} — Scale a deployment
    - {{"action": "restart", "deployment": "<name>", "namespace": "<ns>"}} — Rollout restart a deployment
    - {{"action": "create", "manifest": "<yaml-string>", "namespace": "<ns>"}} — Deploy a resource
@@ -575,12 +577,43 @@ CURRENT CLUSTER STATE:
     return result_payload
 
 
+def _namespace_delete_target(data: dict) -> str:
+    name = data.get("name")
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
+        raise HTTPException(status_code=400, detail="A valid Kubernetes namespace name is required.")
+    if name == "default" or name in SYSTEM_NAMESPACES:
+        raise HTTPException(status_code=403, detail=f"Cannot delete protected namespace '{name}'.")
+    if data.get("namespace", name) != name:
+        raise HTTPException(status_code=400, detail="Conflicting namespace deletion targets.")
+    return name
+
+
+@router.post("/namespace-deletion-preview")
+def preview_namespace_deletion(req: dict):
+    """Read the live target for confirmation without sending any delete request."""
+    name = _namespace_delete_target(req)
+    v1 = get_k8s_client()
+    try:
+        metadata = v1.read_namespace(name=name, _request_timeout=(3, 10)).metadata
+    except ApiException as exc:
+        raise HTTPException(status_code=exc.status or 500, detail=_api_error_message(exc)) from exc
+    if not metadata or metadata.name != name or not metadata.uid or metadata.deletion_timestamp:
+        raise HTTPException(status_code=409, detail="Namespace identity is unavailable or deletion is in progress.")
+    server = urlsplit(v1.api_client.configuration.host).netloc.rsplit("@", 1)[-1]
+    return {"name": name, "uid": metadata.uid, "server": server, "cluster_id": cluster_identity(v1)}
+
+
 @router.post("/execute-action")
-async def execute_action_endpoint(req: dict):
+async def execute_action_endpoint(req: dict, x_confirm_namespace: str | None = Header(None)):
     """Execute a confirmed cluster action. Called after user approves a pending action."""
     action = req.get("action", "unknown")
     namespace = req.get("namespace", "default")
     resource_name = req.get("name") or req.get("deployment") or "cluster"
+    audit_payload = req
+    if action == "delete_namespace":
+        name = req.get("name")
+        namespace = resource_name = name if isinstance(name, str) and 0 < len(name) <= 63 else "unknown"
+        audit_payload = {key: req[key] for key in ("namespace_uid", "cluster_id") if key in req}
     kind_map = {
         "delete_pod": "Pod",
         "scale": "Deployment",
@@ -591,14 +624,14 @@ async def execute_action_endpoint(req: dict):
     resource_kind = kind_map.get(action, "Resource")
 
     try:
-        result = await asyncio.to_thread(_execute_action, req)
+        result = await asyncio.to_thread(_execute_action, req, confirm_namespace=x_confirm_namespace)
         await record_audit_log(
             action_type=action,
             resource_kind=resource_kind,
             resource_name=resource_name,
             namespace=namespace,
             initiated_by="ai",
-            payload=req,
+            payload=audit_payload,
             status="success",
             message=result.get("message"),
         )
@@ -620,7 +653,7 @@ async def execute_action_endpoint(req: dict):
             resource_name=resource_name,
             namespace=namespace,
             initiated_by="ai",
-            payload=req,
+            payload=audit_payload,
             status="failed",
             message=detail,
         )
@@ -657,7 +690,7 @@ def _get_cluster_context(req: AnalyzeRequest) -> str:
     return get_cluster_context(req.context or "")
 
 
-def _execute_action(action_data: dict) -> dict:
+def _execute_action(action_data: dict, *, confirm_namespace: str | None = None) -> dict:
     """Execute a cluster action based on parsed AI intent."""
     action = action_data.get("action")
     namespace = action_data.get("namespace", "default")
@@ -694,10 +727,21 @@ def _execute_action(action_data: dict) -> dict:
         }
 
     elif action == "delete_namespace":
-        name = action_data["name"]
+        name = _namespace_delete_target(action_data)
+        # Model-generated and restored action JSON must never supply operator confirmation.
+        if confirm_namespace != name:
+            raise HTTPException(status_code=400, detail="Type the exact namespace name to confirm deletion.")
+        uid = action_data.get("namespace_uid")
+        cluster_id = action_data.get("cluster_id")
+        if not isinstance(uid, str) or not uid.strip() or not isinstance(cluster_id, str) or not cluster_id:
+            raise HTTPException(status_code=400, detail="Review the namespace before confirming deletion.")
         v1 = get_k8s_client()
-        v1.delete_namespace(name=name)
-        return {"status": "success", "message": f"Done! Namespace '{name}' and all its resources have been deleted."}
+        if cluster_id != cluster_identity(v1):
+            raise HTTPException(status_code=409, detail="The active cluster changed. Review the namespace again.")
+        v1.delete_namespace(
+            name=name, body=V1DeleteOptions(preconditions=V1Preconditions(uid=uid)), _request_timeout=(3, 10)
+        )
+        return {"status": "success", "message": f"Deletion requested for namespace '{name}'. This cannot be undone."}
 
     elif action == "get_logs":
         name = action_data["name"]

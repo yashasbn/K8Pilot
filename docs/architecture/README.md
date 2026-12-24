@@ -111,6 +111,19 @@ execute-action endpoint. Other mutation endpoints and optional incident
 auto-healing also exist; there is not yet a single enforced approval, policy,
 verification, and rollback lifecycle for every mutation.
 
+For `delete_namespace`, chat sends the target name to
+`POST /api/ai/namespace-deletion-preview`. The API only reads the namespace;
+it never sends a delete request during review. The card shows the API
+server and UID; it does not restore approval from saved messages. The UI
+sends the reviewed `namespace_uid` and `cluster_id` to `/api/ai/execute-action`
+with the exact typed name in `X-Confirm-Namespace`, separate from the proposal.
+The API compares the cluster endpoint and CA fingerprint and Kubernetes
+enforces the UID precondition on deletion. Both endpoints reject `default`,
+`kube-system`, `kube-public`, and `kube-node-lease`. The audit entry records
+the execution request's outcome against the target namespace, not completion
+of finalization. These checks prevent accidental deletion, not unauthorized
+API access; clients still need appropriate access controls.
+
 Sources: [AI route](../../backend/app/api/ai.py),
 [investigation agent](../../backend/app/core/agent.py),
 [AI chat UI](../../frontend/src/pages/AIChat.tsx), and
@@ -145,7 +158,8 @@ incidents require manual review (`review_namespace`) and have no action
 payload. Listing and healing recheck the stored incident namespace, so even
 older incidents are protected before the next scan. The incident healing
 endpoint returns HTTP 409 regardless of the initiator. This rule does not
-cover separate operator or AI actions. `default` is not protected.
+cover separate operator or AI actions. Workloads in `default` remain eligible
+for incident healing even though the namespace itself cannot be deleted via chat.
 
 The monitor only considers controlling owner references with a name and UID.
 Standalone pods, Job pods, and pods without a supported controller stay open

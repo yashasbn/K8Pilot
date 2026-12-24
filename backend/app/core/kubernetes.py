@@ -1,4 +1,6 @@
+import hashlib
 import logging
+from pathlib import Path
 
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
@@ -7,9 +9,17 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
+
 _k8s_configured = False
 _k8s_available = False
 _active_context: str | None = settings.kube_context
+
+
+def cluster_identity(v1: client.CoreV1Api) -> str:
+    configuration = v1.api_client.configuration
+    ca = Path(configuration.ssl_ca_cert).read_bytes() if configuration.ssl_ca_cert else b""
+    return hashlib.sha256(configuration.host.encode() + b"\0" + ca).hexdigest()
 
 
 def _ensure_config():

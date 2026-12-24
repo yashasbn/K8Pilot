@@ -87,9 +87,10 @@ export default function AuditLogs() {
           </span>
         )
       case 'delete_pod':
+      case 'delete_namespace':
         return (
           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/20">
-            <Trash2 size={11} /> Delete Pod
+            <Trash2 size={11} /> {type === 'delete_namespace' ? 'Delete Namespace' : 'Delete Pod'}
           </span>
         )
       case 'create':
@@ -160,6 +161,7 @@ export default function AuditLogs() {
             <option value="scale">Scale</option>
             <option value="restart">Restart</option>
             <option value="delete_pod">Delete Pod</option>
+            <option value="delete_namespace">Delete Namespace</option>
             <option value="create">Deploy</option>
           </select>
 

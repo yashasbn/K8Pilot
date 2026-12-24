@@ -558,7 +558,7 @@ YOUR CAPABILITIES:
    When the user explicitly asks to perform an action on the cluster (or when an operational fix is necessary):
    Respond with a JSON action block wrapped in ```action ... ``` code tags:
    - {{"action": "delete_pod", "name": "<pod-name>", "namespace": "<ns>"}}
-   - {{"action": "delete_namespace", "name": "<namespace>"}}
+   - {{"action": "delete_namespace", "name": "<namespace>"}} — Only if explicitly requested. Never supply confirmation.
    - {{"action": "scale", "deployment": "<name>", "namespace": "<ns>", "replicas": <n>}}
    - {{"action": "restart", "deployment": "<name>", "namespace": "<ns>"}}
    - {{"action": "create", "manifest": "<yaml-string>", "namespace": "<ns>"}}

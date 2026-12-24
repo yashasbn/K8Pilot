@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import httpx
+from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from kubernetes.config.config_exception import ConfigException
 from kubernetes.utils import FailToCreateError
@@ -76,6 +77,111 @@ class ActionEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(audit.call_args.kwargs["status"], "failed")
+
+    async def test_namespace_deletion_rejects_protected_and_invalid_targets_before_contacting_kubernetes(self):
+        with patch("app.api.ai.get_k8s_client") as get_client, patch("app.api.ai.record_audit_log") as audit:
+            async with _api_client() as api:
+                for name, expected in (
+                    ("default", 403),
+                    ("kube-system", 403),
+                    ("kube-public", 403),
+                    ("kube-node-lease", 403),
+                    ("bad/name", 400),
+                    ("", 400),
+                    (None, 400),
+                ):
+                    with self.subTest(name=name):
+                        preview = await api.post("/api/ai/namespace-deletion-preview", json={"name": name})
+                        result = await api.post(
+                            "/api/ai/execute-action",
+                            json={"action": "delete_namespace", "name": name, "namespace_uid": "abc"},
+                            headers={"X-Confirm-Namespace": name or ""},
+                        )
+                        self.assertEqual(preview.status_code, expected)
+                        self.assertEqual(result.status_code, expected)
+                        self.assertEqual(audit.await_args.kwargs["status"], "failed")
+        get_client.assert_not_called()
+
+    async def test_namespace_deletion_requires_separate_exact_confirmation_and_reviewed_uid(self):
+        action = {
+            "action": "delete_namespace",
+            "name": "shop",
+            "namespace_uid": "abc",
+            "cluster_id": "cluster",
+            "confirmation": "shop",
+        }
+        with patch("app.api.ai.get_k8s_client") as get_client, patch("app.api.ai.record_audit_log") as audit:
+            async with _api_client() as api:
+                for headers, fields in (
+                    ({}, {}),
+                    ({"X-Confirm-Namespace": "Shop"}, {}),
+                    ({"X-Confirm-Namespace": "shop"}, {"namespace_uid": None}),
+                    ({"X-Confirm-Namespace": "shop"}, {"cluster_id": None}),
+                    ({"X-Confirm-Namespace": "shop"}, {"namespace": "other"}),
+                ):
+                    with self.subTest(headers=headers, fields=fields):
+                        result = await api.post("/api/ai/execute-action", json={**action, **fields}, headers=headers)
+                        self.assertEqual(result.status_code, 400)
+                        self.assertEqual(audit.await_args.kwargs["status"], "failed")
+                        self.assertEqual(audit.await_args.kwargs["namespace"], "shop")
+                        self.assertNotIn("confirmation", audit.await_args.kwargs["payload"])
+        get_client.assert_not_called()
+
+    async def test_namespace_preview_rejects_unidentified_targets_and_reports_read_errors(self):
+        core = Mock()
+        with patch("app.api.ai.get_k8s_client", return_value=core):
+            async with _api_client() as api:
+                core.read_namespace.return_value.metadata = client.V1ObjectMeta(name="shop")
+                result = await api.post("/api/ai/namespace-deletion-preview", json={"name": "shop"})
+                self.assertEqual(result.status_code, 409)
+                core.read_namespace.side_effect = ApiException(status=403, reason="Read denied")
+                denied = await api.post("/api/ai/namespace-deletion-preview", json={"name": "shop"})
+                self.assertEqual(denied.status_code, 403)
+                self.assertIn("Read denied", denied.json()["detail"])
+                core.delete_namespace.assert_not_called()
+
+    async def test_namespace_delete_previews_then_requests_only_the_reviewed_namespace(self):
+        core = Mock()
+        core.api_client.configuration = client.Configuration(host="https://cluster.test")
+        core.read_namespace.return_value.metadata = client.V1ObjectMeta(name="shop", uid="original")
+        with patch("app.api.ai.get_k8s_client", return_value=core), patch("app.api.ai.record_audit_log") as audit:
+            async with _api_client() as api:
+                preview = await api.post("/api/ai/namespace-deletion-preview", json={"name": "shop"})
+                self.assertEqual(preview.status_code, 200)
+                self.assertEqual(preview.json()["server"], "cluster.test")
+                self.assertEqual(preview.json()["name"], "shop")
+                self.assertEqual(preview.json()["uid"], "original")
+                core.delete_namespace.assert_not_called()
+                audit.assert_not_awaited()
+
+                action = {
+                    "action": "delete_namespace",
+                    "name": "shop",
+                    "namespace_uid": preview.json()["uid"],
+                    "cluster_id": preview.json()["cluster_id"],
+                }
+                headers = {"X-Confirm-Namespace": "shop"}
+                core.api_client.configuration.host = "https://other.test"
+                switched = await api.post("/api/ai/execute-action", json=action, headers=headers)
+                self.assertEqual(switched.status_code, 409)
+                core.delete_namespace.assert_not_called()
+
+                core.api_client.configuration.host = "https://cluster.test"
+                result = await api.post("/api/ai/execute-action", json=action, headers=headers)
+                self.assertEqual(result.status_code, 200)
+                self.assertIn("requested", result.json()["message"])
+                deletion = core.delete_namespace.call_args.kwargs
+                self.assertEqual(deletion["name"], "shop")
+                self.assertEqual(deletion["body"].preconditions.uid, "original")
+                self.assertIsNone(deletion.get("dry_run"))
+                self.assertEqual(audit.await_args.kwargs["namespace"], "shop")
+                self.assertEqual(audit.await_args.kwargs["status"], "success")
+
+                core.delete_namespace.side_effect = ApiException(status=409, reason="UID conflict")
+                conflict = await api.post("/api/ai/execute-action", json=action, headers=headers)
+                self.assertEqual(conflict.status_code, 409)
+                self.assertEqual(audit.await_args.kwargs["status"], "failed")
+                self.assertEqual(core.delete_namespace.call_count, 2)
 
     async def test_unconfigured_cluster_returns_service_unavailable(self):
         with patch("app.api.actions.get_k8s_client", side_effect=ConfigException("no cluster")):

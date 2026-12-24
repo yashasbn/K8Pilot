@@ -9,10 +9,10 @@ from fastapi import HTTPException
 from kubernetes import client
 
 from app.api.incidents import trigger_scan
+from app.core.kubernetes import cluster_identity
 from app.core.monitor import (
     ClusterHealConflict,
     ClusterScanError,
-    _cluster_identity,
     execute_self_healing,
     scan_cluster_for_anomalies,
 )
@@ -520,7 +520,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             status="open",
             namespace="default",
             details={
-                "cluster_id": _cluster_identity(source),
+                "cluster_id": cluster_identity(source),
                 "pod_uid": "pod-uid",
                 "pod_name": "test-pod",
                 "recommended_action": "delete_pod",

@@ -62,6 +62,7 @@ main
      - Intelligent prompt routing: separates technical SRE diagnostic requests from mutating actions.
      - Dynamic target-namespace resolution (e.g. `kube-system`).
      - Example-filtering guardrail: prevents conversational example actions from triggering real authorization cards.
+     - Namespace deletion in chat requires a read-only review and typed name, checks cluster identity and namespace UID, and blocks built-in namespaces.
 
 ---
 
@@ -104,7 +105,7 @@ main
      - Multi-turn conversation context injection into LLM prompts.
      - Ability to delete previous sessions with cascading message cleanup.
   3. **Cluster Action Audit Logging (`/audit`)**:
-     - Dedicated Audit Trail page tracking all mutations: `scale`, `restart`, `delete_pod`, `create`.
+     - Dedicated Audit Trail page tracking mutations: `scale`, `restart`, `delete_pod`, `delete_namespace`, `create`.
      - Detailed parameter logging, timestamping, initiated by (User vs AI badge), and status (Success/Failed).
      - Full filter controls by namespace, action type, outcome, and text search.
 
