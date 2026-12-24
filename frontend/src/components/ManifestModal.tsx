@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
-import axios from 'axios'
+import axios, { type AxiosError } from 'axios'
 import { X, Copy, Check, Download, FileCode, Loader2, Edit3, Eye, Play, ShieldCheck } from 'lucide-react'
 
 interface ManifestModalProps {
@@ -9,6 +9,12 @@ interface ManifestModalProps {
   kind: string
   name: string
   namespace: string
+}
+
+interface ApplyFeedback {
+  type: 'success' | 'error'
+  text: string
+  conflictManifest?: string
 }
 
 export default function ManifestModal({
@@ -21,7 +27,7 @@ export default function ManifestModal({
   const [copied, setCopied] = useState(false)
   const [editMode, setEditMode] = useState(false)
   const [editedYaml, setEditedYaml] = useState('')
-  const [applyFeedback, setApplyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
+  const [applyFeedback, setApplyFeedback] = useState<ApplyFeedback | null>(null)
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['manifest', kind, name, namespace],
@@ -40,19 +46,23 @@ export default function ManifestModal({
   }, [data?.yaml, isOpen])
 
   const applyMutation = useMutation({
-    mutationFn: ({ dryRun }: { dryRun: boolean }) =>
+    mutationFn: ({ manifest, dryRun, force }: { manifest: string; dryRun: boolean; force?: boolean }) =>
       axios.post('/api/actions/apply-yaml', {
-        manifest: editedYaml,
+        manifest,
         namespace: namespace || 'default',
         dry_run: dryRun,
+        ...(force && { force_conflicts: true }),
       }),
+    onMutate: () => setApplyFeedback(null),
     onSuccess: (res) => {
       setApplyFeedback({ type: 'success', text: res.data?.message || 'Success' })
     },
-    onError: (err: any) => {
+    onError: (err: AxiosError<{ detail?: string; can_force_conflicts?: boolean }>, { manifest }) => {
+      const response = err.response
       setApplyFeedback({
         type: 'error',
-        text: err.response?.data?.detail || err.message || 'Failed to apply YAML',
+        text: response?.data?.detail || err.message || 'Failed to apply YAML',
+        conflictManifest: response?.status === 409 && response.data?.can_force_conflicts === true ? manifest : undefined,
       })
     },
   })
@@ -162,7 +172,11 @@ export default function ManifestModal({
           ) : editMode ? (
             <textarea
               value={editedYaml}
-              onChange={(e) => setEditedYaml(e.target.value)}
+              readOnly={applyMutation.isPending}
+              onChange={(e) => {
+                setEditedYaml(e.target.value)
+                setApplyFeedback(null)
+              }}
               spellCheck={false}
               className="w-full h-96 bg-gray-950 text-gray-100 font-mono text-xs p-3 rounded-lg border border-gray-800 focus:outline-none focus:border-blue-500 resize-y"
             />
@@ -185,13 +199,29 @@ export default function ManifestModal({
         {/* Feedback Banner */}
         {applyFeedback && (
           <div
-            className={`px-6 py-2 text-xs border-t ${
+            className={`px-6 py-2 text-xs border-t max-h-48 overflow-auto ${
               applyFeedback.type === 'success'
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                 : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
             }`}
           >
-            {applyFeedback.text}
+            <p className="whitespace-pre-wrap break-words">{applyFeedback.text}</p>
+            {editMode && applyFeedback.conflictManifest === editedYaml && (
+              <div className="mt-2 flex items-center justify-between gap-3">
+                <p>Force Apply overwrites the conflicting fields and transfers ownership to K8Pilot.</p>
+                <button
+                  onClick={() => {
+                    if (confirm(`Overwrite the conflicting fields and take ownership for K8Pilot?\n\n${applyFeedback.text}`)) {
+                      applyMutation.mutate({ manifest: editedYaml, dryRun: false, force: true })
+                    }
+                  }}
+                  disabled={applyMutation.isPending}
+                  className="shrink-0 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium disabled:opacity-50"
+                >
+                  Force Apply
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -202,7 +232,7 @@ export default function ManifestModal({
             {editMode && (
               <>
                 <button
-                  onClick={() => applyMutation.mutate({ dryRun: true })}
+                  onClick={() => applyMutation.mutate({ manifest: editedYaml, dryRun: true })}
                   disabled={applyMutation.isPending}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 transition font-medium disabled:opacity-50"
                 >
@@ -212,7 +242,7 @@ export default function ManifestModal({
                 <button
                   onClick={() => {
                     if (confirm('Apply these YAML changes to the cluster?')) {
-                      applyMutation.mutate({ dryRun: false })
+                      applyMutation.mutate({ manifest: editedYaml, dryRun: false })
                     }
                   }}
                   disabled={applyMutation.isPending}

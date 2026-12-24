@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -12,6 +13,15 @@ from app.api.actions import _apply_docs, _ManifestApplyError
 from app.main import app
 
 CONFIGMAP = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "probe"}}
+LIVE_MANIFEST = """apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: probe
+  uid: original
+  resourceVersion: "42"
+data:
+  color: green
+"""
 
 
 def _api_client():
@@ -69,6 +79,70 @@ class ActionEndpointTests(unittest.IsolatedAsyncioTestCase):
                 response = await http_client.post("/api/actions/apply-yaml", json={"manifest": "just text"})
 
         self.assertEqual(response.status_code, 400)
+
+    async def test_manifest_apply_respects_ownership_until_explicit_override(self):
+        conflict = ApiException(status=409, reason="Conflict")
+        conflict.body = json.dumps(
+            {
+                "message": 'Apply failed with 1 conflict: conflict with "fixture-manager": .data.color',
+                "details": {"causes": [{"reason": "FieldManagerConflict", "field": ".data.color"}]},
+            }
+        )
+        with (
+            patch("app.api.actions.get_k8s_client"),
+            patch("app.api.actions.DynamicClient") as dynamic,
+            patch("app.api.actions.record_audit_log") as audit,
+        ):
+            apply = dynamic.return_value.server_side_apply
+            apply.side_effect = [conflict, conflict, None]
+            request = {"manifest": LIVE_MANIFEST, "namespace": "shop"}
+            async with _api_client() as api:
+                for dry_run in (True, False):
+                    result = await api.post("/api/actions/apply-yaml", json={**request, "dry_run": dry_run})
+                    self.assertEqual(result.status_code, 409)
+                    self.assertIn('conflict with "fixture-manager": .data.color', result.json()["detail"])
+                    self.assertTrue(result.json()["can_force_conflicts"])
+                    self.assertFalse(apply.call_args.kwargs["force_conflicts"])
+                    if dry_run:
+                        audit.assert_not_awaited()
+                self.assertEqual(audit.await_args.kwargs["status"], "failed")
+                self.assertFalse(audit.await_args.kwargs["payload"]["force_conflicts"])
+                retry = await api.post("/api/actions/apply-yaml", json={**request, "force_conflicts": True})
+                self.assertEqual(retry.status_code, 200)
+                self.assertTrue(apply.call_args.kwargs["force_conflicts"])
+                self.assertEqual(apply.call_args.kwargs["body"]["metadata"]["resourceVersion"], "42")
+                self.assertEqual(apply.call_args.kwargs["body"]["metadata"]["uid"], "original")
+                self.assertEqual(audit.await_args.kwargs["status"], "success")
+                self.assertTrue(audit.await_args.kwargs["payload"]["force_conflicts"])
+                self.assertEqual(audit.await_count, 2)
+
+    async def test_manifest_override_requires_an_explicit_boolean_and_one_versioned_object(self):
+        with patch("app.api.actions.get_k8s_client"), patch("app.api.actions.DynamicClient") as dynamic:
+            async with _api_client() as api:
+                for manifest, force, expected in (
+                    (LIVE_MANIFEST, "true", 422),
+                    (LIVE_MANIFEST + "---\n" + LIVE_MANIFEST, True, 400),
+                    (LIVE_MANIFEST.replace("  uid: original\n", ""), True, 400),
+                    (LIVE_MANIFEST.replace('  resourceVersion: "42"\n', ""), True, 400),
+                    (LIVE_MANIFEST.replace('"42"', '"0"'), True, 400),
+                ):
+                    with self.subTest(manifest=manifest, force=force):
+                        result = await api.post(
+                            "/api/actions/apply-yaml",
+                            json={"manifest": manifest, "force_conflicts": force, "dry_run": True},
+                        )
+                        self.assertEqual(result.status_code, expected)
+        dynamic.return_value.server_side_apply.assert_not_called()
+
+    async def test_stale_manifest_conflict_does_not_offer_an_ownership_override(self):
+        with patch("app.api.actions.get_k8s_client"), patch("app.api.actions.DynamicClient") as dynamic:
+            dynamic.return_value.server_side_apply.side_effect = ApiException(status=409, reason="Object modified")
+            async with _api_client() as api:
+                result = await api.post("/api/actions/apply-yaml", json={"manifest": LIVE_MANIFEST, "dry_run": True})
+        self.assertEqual(result.status_code, 409)
+        self.assertIn("Object modified", result.json()["detail"])
+        self.assertNotIn("can_force_conflicts", result.json())
+        self.assertFalse(dynamic.return_value.server_side_apply.call_args.kwargs["force_conflicts"])
 
     async def test_unknown_ai_action_is_a_client_error(self):
         with patch("app.api.ai.record_audit_log") as audit:
