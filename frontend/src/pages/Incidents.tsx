@@ -18,8 +18,10 @@ import {
   Bell,
 } from 'lucide-react'
 import { type IncidentItem, matchesIncidentSearch } from '../lib/incidents'
+import { useClusterReadOnly } from '../lib/clusterAccess'
 
 export default function Incidents() {
+  const readOnly = useClusterReadOnly()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
@@ -41,6 +43,7 @@ export default function Incidents() {
     queryKey: ['incident-settings'],
     queryFn: () => axios.get('/api/incidents/settings').then((r) => r.data),
   })
+  const autoHealEnabled = !readOnly && settings?.auto_heal_enabled
 
   const testWebhookMutation = useMutation({
     mutationFn: () => axios.post('/api/incidents/test-webhook'),
@@ -177,10 +180,10 @@ export default function Incidents() {
         <div className="flex items-center gap-3">
           {/* Auto-Heal Mode Toggle */}
           <button
-            onClick={() => toggleAutoHealMutation.mutate(!settings?.auto_heal_enabled)}
-            disabled={toggleAutoHealMutation.isPending}
-            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium transition ${
-              settings?.auto_heal_enabled
+            onClick={() => toggleAutoHealMutation.mutate(!autoHealEnabled)}
+            disabled={readOnly || toggleAutoHealMutation.isPending}
+            className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium transition disabled:opacity-50 ${
+              autoHealEnabled
                 ? 'bg-purple-600/20 text-purple-300 border-purple-500/40 hover:bg-purple-600/30'
                 : 'bg-gray-900 text-gray-400 border-gray-800 hover:text-gray-200'
             }`}
@@ -188,17 +191,17 @@ export default function Incidents() {
           >
             <Zap
               size={14}
-              className={settings?.auto_heal_enabled ? 'text-purple-400 fill-purple-400' : 'text-gray-500'}
+              className={autoHealEnabled ? 'text-purple-400 fill-purple-400' : 'text-gray-500'}
             />
             <span>Auto-Heal Agent:</span>
             <span
               className={`font-mono text-[10px] uppercase font-bold px-1.5 py-0.5 rounded ${
-                settings?.auto_heal_enabled
+                autoHealEnabled
                   ? 'bg-purple-500/20 text-purple-300'
                   : 'bg-gray-800 text-gray-400'
               }`}
             >
-              {settings?.auto_heal_enabled ? 'Enabled' : 'Manual'}
+              {readOnly ? 'Disabled' : autoHealEnabled ? 'Enabled' : 'Manual'}
             </span>
           </button>
 
@@ -523,7 +526,7 @@ export default function Incidents() {
                             healMutation.mutate(inc.id)
                           }
                         }}
-                        disabled={isHealPending}
+                        disabled={readOnly || isHealPending}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-blue-600 hover:from-purple-500 hover:to-blue-500 text-white text-xs font-semibold shadow-md shadow-purple-600/20 transition disabled:opacity-50"
                         title="Request a workload restart or pod deletion"
                       >

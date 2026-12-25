@@ -77,6 +77,7 @@ services:
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3}
       PROMETHEUS_URL: http://prometheus:9090
       K8PILOT_API_TOKEN: ${K8PILOT_API_TOKEN:-}
+      K8PILOT_READ_ONLY: ${K8PILOT_READ_ONLY:-false}
       INCIDENT_WEBHOOK_URL: ${INCIDENT_WEBHOOK_URL:-}
     volumes:
       - ./backend:/app

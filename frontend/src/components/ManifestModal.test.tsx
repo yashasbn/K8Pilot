@@ -3,6 +3,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import axios from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ClusterReadOnlyContext } from '../lib/clusterAccess'
 import ManifestModal from './ManifestModal'
 
 vi.mock('axios', async (importOriginal) => {
@@ -23,11 +24,13 @@ const conflict = {
   },
 }
 
-function renderModal() {
+function renderModal(readOnly = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
     <QueryClientProvider client={client}>
-      <ManifestModal isOpen onClose={() => {}} kind="Deployment" name="web" namespace="shop" />
+      <ClusterReadOnlyContext.Provider value={readOnly}>
+        <ManifestModal isOpen onClose={() => {}} kind="Deployment" name="web" namespace="shop" />
+      </ClusterReadOnlyContext.Provider>
     </QueryClientProvider>,
   )
 }
@@ -94,6 +97,20 @@ describe('ManifestModal', () => {
     await user.click(screen.getByRole('button', { name: /dry-run/i }))
 
     expect(await screen.findByText('Invalid YAML: mapping values')).toBeInTheDocument()
+  })
+
+  it('allows override previews but disables both live apply paths in read-only mode', async () => {
+    mockedAxios.post.mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce({ data: { message: 'Dry-run succeeded', preview } })
+    const user = userEvent.setup()
+    renderModal(true)
+    await user.click(await screen.findByRole('button', { name: 'Edit YAML' }))
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Dry-Run' }))
+    await user.click(await screen.findByRole('button', { name: 'Preview override' }))
+    expect(await screen.findByText('/spec/replicas')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Force Apply' })).toBeDisabled()
+    expect(mockedAxios.post).toHaveBeenCalledTimes(2)
   })
 
   it('requires a separate confirmation before taking ownership of conflicting fields', async () => {

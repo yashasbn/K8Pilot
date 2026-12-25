@@ -99,6 +99,8 @@ export default function AuditLogs() {
             <FileCode size={11} /> Deploy
           </span>
         )
+      case 'read_only_denied':
+        return <span className="text-xs text-amber-300">Read-only denial</span>
       default:
         return (
           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-gray-800 text-gray-300 border border-gray-700">
@@ -163,6 +165,7 @@ export default function AuditLogs() {
             <option value="delete_pod">Delete Pod</option>
             <option value="delete_namespace">Delete Namespace</option>
             <option value="create">Deploy</option>
+            <option value="read_only_denied">Read-only denial</option>
           </select>
 
           {/* Status Filter */}
@@ -256,11 +259,11 @@ export default function AuditLogs() {
                     </td>
 
                     <td className="py-3 px-4 font-mono text-gray-300 text-[11px]">
-                      {log.namespace}
+                      {log.namespace || '-'}
                     </td>
 
                     <td className="py-3 px-4 whitespace-nowrap">
-                      {log.initiated_by === 'ai' ? (
+                      {log.initiated_by === 'api' ? 'API' : log.initiated_by === 'ai' ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium bg-purple-500/10 text-purple-300 border border-purple-500/20">
                           <Sparkles size={11} className="text-purple-400" /> AI Assistant
                         </span>

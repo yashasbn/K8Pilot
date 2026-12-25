@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import axios, { type AxiosError } from 'axios'
 import { X, Copy, Check, Download, FileCode, Loader2, Edit3, Eye, Play, ShieldCheck } from 'lucide-react'
+import { useClusterReadOnly } from '../lib/clusterAccess'
 
 interface ManifestModalProps {
   isOpen: boolean
@@ -72,6 +73,7 @@ export default function ManifestModal({
   name,
   namespace,
 }: ManifestModalProps) {
+  const readOnly = useClusterReadOnly()
   const [copied, setCopied] = useState(false)
   const [editMode, setEditMode] = useState(false)
   const [editedYaml, setEditedYaml] = useState('')
@@ -287,7 +289,7 @@ export default function ManifestModal({
                       applyMutation.mutate({ manifest: editedYaml, dryRun: false, overrideConflict: applyFeedback.conflict })
                     }
                   }}
-                  disabled={applyMutation.isPending}
+                  disabled={readOnly || applyMutation.isPending}
                   className="shrink-0 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium disabled:opacity-50"
                 >
                   Force Apply
@@ -301,6 +303,7 @@ export default function ManifestModal({
         <div className="px-6 py-3 border-t border-gray-800 bg-gray-900/80 flex items-center justify-between text-xs text-gray-400">
           <span>{applyMutation.isPending
             ? (applyMutation.variables.dryRun ? 'Checking changes...' : 'Applying changes...')
+            : readOnly ? 'Read-only: preview changes with Dry-Run. Apply is disabled.'
             : (editMode ? 'Dry-Run previews changes without applying them.' : 'Kubernetes API manifest export')}</span>
           <div className="flex items-center gap-2">
             {editMode && (
@@ -319,7 +322,7 @@ export default function ManifestModal({
                       applyMutation.mutate({ manifest: editedYaml, dryRun: false })
                     }
                   }}
-                  disabled={applyMutation.isPending}
+                  disabled={readOnly || applyMutation.isPending}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition font-medium disabled:opacity-50"
                 >
                   <Play size={14} />

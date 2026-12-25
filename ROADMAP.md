@@ -63,6 +63,7 @@ main
      - Dynamic target-namespace resolution (e.g. `kube-system`).
      - Example-filtering guardrail: prevents conversational example actions from triggering real authorization cards.
      - Namespace deletion in chat requires a read-only review and typed name, checks cluster identity and namespace UID, and blocks built-in namespaces.
+     - `K8PILOT_READ_ONLY=true` blocks cluster writes, pod exec and healing across all contexts while retaining diagnostics and manifest previews.
 
 ---
 

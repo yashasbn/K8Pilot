@@ -31,7 +31,7 @@ Auto-format backend code with `backend/.venv/bin/ruff format backend`.
 
 ### End-to-end smoke test
 
-With the stack running (`make dev`) and your kubeconfig pointing at the same cluster:
+Use a disposable cluster with the stack running (`make dev`), `K8PILOT_READ_ONLY=false` and your kubeconfig pointing at the same cluster. The smoke test creates and deletes Kubernetes resources directly, outside the backend's read-only policy:
 
 ```bash
 K8PILOT_API_TOKEN=<token> KUBE_CONTEXT=K8Pilot backend/.venv/bin/python scripts/e2e_smoke.py

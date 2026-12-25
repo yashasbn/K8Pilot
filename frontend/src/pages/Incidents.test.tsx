@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import axios from 'axios'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ClusterReadOnlyContext } from '../lib/clusterAccess'
 import type { IncidentItem } from '../lib/incidents'
 import Incidents from './Incidents'
 
@@ -24,7 +25,7 @@ describe('incident remediation', () => {
     remediation_message: 'Triggered rolling restart',
   }
 
-  function renderIncidents(details: IncidentItem['details'] = pendingRequest, namespace = 'shop') {
+  function renderIncidents(details: IncidentItem['details'] = pendingRequest, namespace = 'shop', readOnly = false) {
     mockedAxios.get.mockImplementation(async (url) => {
       if (String(url).startsWith('/api/incidents?')) {
         return { data: [{
@@ -42,10 +43,20 @@ describe('incident remediation', () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(
       <QueryClientProvider client={queryClient}>
-        <MemoryRouter><Incidents /></MemoryRouter>
+        <ClusterReadOnlyContext.Provider value={readOnly}>
+          <MemoryRouter><Incidents /></MemoryRouter>
+        </ClusterReadOnlyContext.Provider>
       </QueryClientProvider>,
     )
   }
+
+  it('disables both healing controls but keeps diagnosis and dismissal in read-only mode', async () => {
+    renderIncidents({ recommended_action: 'restart' }, 'shop', true)
+    expect(await screen.findByRole('button', { name: 'Auto-Heal' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /auto-heal agent/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Diagnose with AI' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Dismiss' })).toBeEnabled()
+  })
 
   it('identifies the rollout awaiting automatic verification without claiming recovery', async () => {
     renderIncidents({

@@ -17,7 +17,7 @@ from kubernetes.utils import FailToCreateError
 from pydantic import BaseModel, Field
 
 from app.core.audit import record_audit_log
-from app.core.kubernetes import get_apps_client, get_k8s_client
+from app.core.kubernetes import get_apps_client, get_k8s_client, require_cluster_write
 from app.core.manifest_diff import PREVIEW_KINDS, manifest_diff
 
 router = APIRouter(prefix="/actions", tags=["actions"])
@@ -55,6 +55,7 @@ class PodLogsRequest(BaseModel):
 @router.post("/delete-pod")
 async def delete_pod(req: DeletePodRequest):
     """Delete (stop) a pod by name."""
+    require_cluster_write()
     try:
         v1 = get_k8s_client()
         await asyncio.to_thread(v1.delete_namespaced_pod, name=req.name, namespace=req.namespace)
@@ -90,6 +91,7 @@ async def delete_pod(req: DeletePodRequest):
 @router.post("/scale")
 async def scale_workload(req: ScaleRequest):
     """Scale a Deployment or StatefulSet to a specific number of replicas."""
+    require_cluster_write()
     target_name = req.name or req.deployment
     if not target_name:
         raise HTTPException(status_code=400, detail="Missing resource name/deployment")
@@ -157,6 +159,7 @@ async def scale_workload(req: ScaleRequest):
 @router.post("/restart")
 async def restart_workload(req: RestartDeploymentRequest):
     """Restart a Deployment, StatefulSet, or DaemonSet via rollout restart."""
+    require_cluster_write()
     target_name = req.name or req.deployment
     if not target_name:
         raise HTTPException(status_code=400, detail="Missing resource name/deployment")
@@ -292,6 +295,7 @@ class PodExecRequest(BaseModel):
 @router.post("/exec")
 def exec_in_pod(req: PodExecRequest):
     """Execute a shell command inside a running pod container."""
+    require_cluster_write()
     try:
         v1 = get_k8s_client()
         exec_cmd = ["/bin/sh", "-c", req.command]
@@ -471,6 +475,8 @@ async def apply_yaml_manifest(req: ApplyYamlRequest):
     """Validate (server-side dry-run) or apply a YAML manifest to the cluster."""
     if req.include_diff and not req.dry_run:
         raise HTTPException(status_code=400, detail="Manifest previews require dry_run: true.")
+    if not req.dry_run:
+        require_cluster_write()
     docs = _load_manifest_docs(req.manifest)
     metadata = docs[0]["metadata"]
     # Kubernetes accepts zero as an unconditional update, not a version precondition.

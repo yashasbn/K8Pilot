@@ -17,6 +17,7 @@ import {
   Check,
 } from 'lucide-react'
 import ManifestModal from '../components/ManifestModal'
+import { useClusterReadOnly } from '../lib/clusterAccess'
 
 type TabType = 'deployments' | 'statefulsets' | 'daemonsets'
 
@@ -58,6 +59,7 @@ interface DaemonSetItem {
 }
 
 export default function Workloads() {
+  const readOnly = useClusterReadOnly()
   const queryClient = useQueryClient()
   const [namespace, setNamespace] = useState('_all')
   const [activeTab, setActiveTab] = useState<TabType>('deployments')
@@ -164,7 +166,7 @@ export default function Workloads() {
   })
 
   const getTargetReplicas = (key: string, current: number) => {
-    return scalingMap[key] !== undefined ? scalingMap[key] : current
+    return !readOnly && scalingMap[key] !== undefined ? scalingMap[key] : current
   }
 
   const setTargetReplicas = (key: string, val: number) => {
@@ -357,7 +359,7 @@ export default function Workloads() {
                             </td>
 
                             <td className="py-3 px-4">
-                              <div className="flex items-center gap-1.5">
+                              <fieldset disabled={readOnly} className="flex items-center gap-1.5 disabled:opacity-50">
                                 <button
                                   onClick={() => setTargetReplicas(key, targetVal - 1)}
                                   disabled={targetVal <= 0}
@@ -397,7 +399,7 @@ export default function Workloads() {
                                     )}
                                   </button>
                                 )}
-                              </div>
+                              </fieldset>
                             </td>
 
                             <td className="py-3 px-4">
@@ -424,8 +426,8 @@ export default function Workloads() {
                                       ns: dep.namespace,
                                     })
                                   }
-                                  disabled={isRestarting}
-                                  className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] font-medium transition"
+                                  disabled={readOnly || isRestarting}
+                                  className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] font-medium transition disabled:opacity-50"
                                   title="Rollout Restart Deployment"
                                 >
                                   <RotateCcw
@@ -524,7 +526,7 @@ export default function Workloads() {
                             </td>
 
                             <td className="py-3 px-4">
-                              <div className="flex items-center gap-1.5">
+                              <fieldset disabled={readOnly} className="flex items-center gap-1.5 disabled:opacity-50">
                                 <button
                                   onClick={() => setTargetReplicas(key, targetVal - 1)}
                                   disabled={targetVal <= 0}
@@ -564,7 +566,7 @@ export default function Workloads() {
                                     )}
                                   </button>
                                 )}
-                              </div>
+                              </fieldset>
                             </td>
 
                             <td className="py-3 px-4">
@@ -591,8 +593,8 @@ export default function Workloads() {
                                       ns: sts.namespace,
                                     })
                                   }
-                                  disabled={isRestarting}
-                                  className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] font-medium transition"
+                                  disabled={readOnly || isRestarting}
+                                  className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] font-medium transition disabled:opacity-50"
                                   title="Rollout Restart StatefulSet"
                                 >
                                   <RotateCcw
@@ -710,8 +712,8 @@ export default function Workloads() {
                                       ns: ds.namespace,
                                     })
                                   }
-                                  disabled={isRestarting}
-                                  className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] font-medium transition"
+                                  disabled={readOnly || isRestarting}
+                                  className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] font-medium transition disabled:opacity-50"
                                   title="Rollout Restart DaemonSet"
                                 >
                                   <RotateCcw

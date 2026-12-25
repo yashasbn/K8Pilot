@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from kubernetes import client
 
 from app.api.incidents import trigger_scan
+from app.core.config import settings
 from app.core.kubernetes import cluster_identity
 from app.core.monitor import (
     ClusterHealConflict,
@@ -28,6 +29,16 @@ def kube_client(host="https://cluster.test"):
 
 
 class MonitorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_read_only_scans_still_record_and_notify_without_automatic_healing(self):
+        source = kube_client()
+        db, incident = self._heal_db(source)
+        with patch.object(settings, "k8pilot_read_only", True):
+            heal, webhook = await self._scan_crash_loop(db, incident, source, "ReplicaSet", "shop-api-new")
+        db.add.assert_called_once()
+        webhook.assert_awaited_once()
+        heal.assert_not_awaited()
+        db.commit.assert_awaited_once()
+
     async def test_slow_cluster_scan_does_not_block_event_loop(self):
         started = threading.Event()
         release = threading.Event()

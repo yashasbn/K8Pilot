@@ -15,7 +15,13 @@ from urllib3.exceptions import HTTPError as Urllib3HTTPError
 from app.core.audit import record_audit_log
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.core.kubernetes import SYSTEM_NAMESPACES, cluster_identity, get_k8s_client, is_k8s_available
+from app.core.kubernetes import (
+    SYSTEM_NAMESPACES,
+    cluster_identity,
+    get_k8s_client,
+    is_k8s_available,
+    require_cluster_write,
+)
 from app.models.audit import ClusterIncident
 
 logger = logging.getLogger("k8pilot.monitor")
@@ -32,6 +38,10 @@ monitor_settings = {
 }
 
 _monitor_task: asyncio.Task | None = None
+
+
+def auto_heal_enabled() -> bool:
+    return not settings.k8pilot_read_only and bool(monitor_settings["auto_heal_enabled"])
 
 
 class ClusterScanError(Exception):
@@ -496,10 +506,7 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
     # Deduplicate and sync to database
     for item in anomalies:
         identity = pod_identities[item["namespace"], item["pod_name"]]
-        auto_heal = monitor_settings.get("auto_heal_enabled") and item["recommended_action"] in (
-            "restart",
-            "delete_pod",
-        )
+        auto_heal = auto_heal_enabled() and item["recommended_action"] in ("restart", "delete_pod")
         if auto_heal:
             # Overlapping timer and API scans must see each other's committed requests.
             # A successful heal commits mid-scan, releasing this transaction lock.
@@ -587,7 +594,7 @@ async def scan_cluster_for_anomalies(db: AsyncSession) -> list[dict[str, Any]]:
             )
 
             # Auto-healing execution if configured
-            if auto_heal and monitor_settings.get("auto_heal_enabled"):
+            if auto_heal and auto_heal_enabled():
                 if pending:
                     logger.info(
                         "Skipping auto-heal for incident %s: incident %s is awaiting verification",
@@ -620,6 +627,7 @@ async def execute_self_healing(
     v1: client.CoreV1Api | None = None,
 ) -> dict[str, Any]:
     """Execute automated remediation action for a detected incident."""
+    require_cluster_write()
     stmt = select(ClusterIncident).where(ClusterIncident.id == incident_id).with_for_update()
     result = await db.execute(stmt)
     incident = result.scalar_one_or_none()

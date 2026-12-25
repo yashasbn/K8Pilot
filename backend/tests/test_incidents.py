@@ -9,13 +9,42 @@ from fastapi import HTTPException
 from pydantic import SecretStr, ValidationError
 
 from app.api.incidents import MonitorSettingsUpdate, dismiss_incident, get_monitor_settings
-from app.core.config import Settings
+from app.core.config import Settings, settings
 from app.core.database import get_db
+from app.core.monitor import monitor_settings
 from app.main import app
 from app.models.audit import ClusterIncident
 
 
 class IncidentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_read_only_rejects_healing_and_cannot_be_disabled_by_monitor_settings(self):
+        db = SimpleNamespace(execute=AsyncMock(), scalar=AsyncMock(return_value=0))
+        api = await self.enterAsyncContext(
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")
+        )
+        with (
+            patch.object(settings, "k8pilot_read_only", True),
+            patch.dict(monitor_settings, auto_heal_enabled=True, scan_interval_seconds=30),
+            patch.dict(app.dependency_overrides, {get_db: lambda: db}),
+            patch("app.main.settings", k8pilot_api_token=SecretStr("")),
+            patch("app.main.record_audit_log"),
+        ):
+            self.assertEqual((await api.post("/api/incidents/17/heal")).status_code, 403)
+            db.execute.assert_not_awaited()
+            for path in ("settings", "stats"):
+                self.assertFalse((await api.get(f"/api/incidents/{path}")).json()["auto_heal_enabled"])
+            response = await api.post(
+                "/api/incidents/settings", json={"auto_heal_enabled": True, "scan_interval_seconds": 5}
+            )
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(monitor_settings["scan_interval_seconds"], 30)
+            change = await api.post("/api/incidents/settings", json={"k8pilot_read_only": False})
+            self.assertEqual(change.status_code, 422)
+            allowed = await api.post(
+                "/api/incidents/settings", json={"auto_heal_enabled": False, "scan_interval_seconds": 7}
+            )
+            self.assertEqual(allowed.json()["scan_interval_seconds"], 7)
+
     async def test_legacy_system_incident_is_review_only_even_before_a_rescan(self):
         incident = ClusterIncident(
             id=17,

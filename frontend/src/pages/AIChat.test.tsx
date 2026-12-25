@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import axios from 'axios'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ClusterReadOnlyContext } from '../lib/clusterAccess'
 import AIChat from './AIChat'
 
 vi.mock('axios', async (importOriginal) => {
@@ -14,17 +15,21 @@ const mockedAxios = vi.mocked(axios, true)
 const proposal = { action: 'delete_namespace', name: 'shop', confirmation: 'shop', namespace_uid: 'fake', cluster_id: 'fake' }
 const preview = { name: 'shop', server: 'cluster.test', uid: 'live', cluster_id: 'reviewed' }
 
-function renderChat(action: Record<string, unknown> = proposal) {
+function renderChat(action: Record<string, unknown> = proposal, readOnly = false, content = 'Proposal') {
   mockedAxios.get.mockImplementation(async (url) => {
     if (url === '/api/ai/sessions') {
       return { data: { sessions: [{ id: 'a', title: 'First chat' }, { id: 'b', title: 'Second chat' }] } }
     }
     if (url.startsWith('/api/ai/sessions/')) {
-      return { data: { messages: [{ role: 'assistant', content: 'Proposal', actions: [action] }] } }
+      return { data: { messages: [{ role: 'assistant', content, actions: [action] }] } }
     }
     return { data: {} }
   })
-  render(<MemoryRouter><AIChat /></MemoryRouter>)
+  render(
+    <ClusterReadOnlyContext.Provider value={readOnly}>
+      <MemoryRouter><AIChat /></MemoryRouter>
+    </ClusterReadOnlyContext.Provider>,
+  )
   return userEvent.setup()
 }
 
@@ -37,6 +42,31 @@ describe('AI chat action approval', () => {
 
   afterEach(() => {
     Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+  })
+
+  it('keeps saved actions and YAML visible without allowing writes in read-only mode', async () => {
+    renderChat({ action: 'restart', deployment: 'web' }, true, '```yaml\nkind: Service\n```')
+    expect(await screen.findByRole('button', { name: 'Confirm & Run' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Apply to Cluster' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled()
+  })
+
+  it('keeps namespace review read-only even after the live identity is available', async () => {
+    mockedAxios.post.mockResolvedValueOnce({ data: preview })
+    const user = renderChat(proposal, true)
+    await user.click(await screen.findByRole('button', { name: 'Review deletion' }))
+    expect(await screen.findByText('cluster.test')).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: /type shop/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Delete namespace' })).not.toBeInTheDocument()
+  })
+
+  it('still allows log requests in read-only mode', async () => {
+    const logs = { action: 'get_logs', name: 'worker' }
+    mockedAxios.post.mockResolvedValue({ data: { status: 'success', message: 'Pod logs' } })
+    const user = renderChat(logs, true)
+    await user.click(await screen.findByRole('button', { name: 'Confirm & Run' }))
+    expect(mockedAxios.post).toHaveBeenCalledWith('/api/ai/execute-action', logs)
   })
 
   it('discards saved approval fields and requires an exact typed name after a live review', async () => {

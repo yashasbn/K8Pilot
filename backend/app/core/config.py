@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     # Kubernetes
     kube_config_path: str | None = None  # None = use default ~/.kube/config
     kube_context: str | None = None
+    k8pilot_read_only: bool = False
 
     # Prometheus
     prometheus_url: str = "http://localhost:9090"
