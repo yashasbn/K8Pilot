@@ -753,7 +753,7 @@ def _execute_action(action_data: dict, *, confirm_namespace: str | None = None) 
         docs = _load_manifest_docs(action_data["manifest"])
         for obj in docs:
             obj["metadata"]["namespace"] = namespace
-        created = _apply_docs(get_k8s_client().api_client, docs, namespace, dry_run=False, create_only=True)
+        created, _ = _apply_docs(get_k8s_client().api_client, docs, namespace, dry_run=False, create_only=True)
         return {"status": "success", "message": f"Done! Resource(s) in namespace '{namespace}': {', '.join(created)}"}
 
     else:

@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from app.core.audit import record_audit_log
 from app.core.kubernetes import get_apps_client, get_k8s_client
+from app.core.manifest_diff import PREVIEW_KINDS, manifest_diff
 
 router = APIRouter(prefix="/actions", tags=["actions"])
 
@@ -324,6 +325,7 @@ class ApplyYamlRequest(BaseModel):
     manifest: str
     namespace: str = "default"
     dry_run: bool = False
+    include_diff: bool = Field(default=False, strict=True)
     force_conflicts: bool = Field(default=False, strict=True)
     initiated_by: str = "user"
 
@@ -369,8 +371,10 @@ def _load_manifest_docs(manifest: str) -> list[dict[str, Any]]:
             raise HTTPException(status_code=400, detail=f"Document {index} is not a Kubernetes object")
         metadata = doc.get("metadata")
         if (
-            not doc.get("apiVersion")
-            or not doc.get("kind")
+            not isinstance(doc.get("apiVersion"), str)
+            or not doc["apiVersion"]
+            or not isinstance(doc.get("kind"), str)
+            or not doc["kind"]
             or not isinstance(metadata, dict)
             or not metadata.get("name")
         ):
@@ -382,8 +386,8 @@ def _load_manifest_docs(manifest: str) -> list[dict[str, Any]]:
 
 
 def _server_side_apply(
-    dyn: DynamicClient, obj: dict[str, Any], namespace: str, dry_run: bool, *, force_conflicts: bool
-) -> str:
+    dyn: DynamicClient, obj: dict[str, Any], namespace: str, dry_run: bool, *, force_conflicts: bool, include_diff: bool
+) -> dict[str, Any] | None:
     body = {k: v for k, v in obj.items() if k != "status"}
     body["metadata"] = {k: v for k, v in obj["metadata"].items() if k != "managedFields"}
     resource = dyn.resources.get(api_version=obj["apiVersion"], kind=obj["kind"])
@@ -391,7 +395,7 @@ def _server_side_apply(
         body["metadata"]["namespace"] = body["metadata"].get("namespace") or namespace
     else:
         body["metadata"].pop("namespace", None)
-    dyn.server_side_apply(
+    result = dyn.server_side_apply(
         resource,
         body=body,
         namespace=body["metadata"].get("namespace"),
@@ -399,7 +403,16 @@ def _server_side_apply(
         force_conflicts=force_conflicts,
         dry_run="All" if dry_run else None,
     )
-    return "dry-run valid" if dry_run else "applied"
+    if not include_diff:
+        return None
+
+    metadata = body["metadata"]
+    live = dyn.get(resource, name=metadata["name"], namespace=metadata["namespace"], _request_timeout=(3, 10)).to_dict()
+    proposed = result.to_dict()
+    for target in (live, proposed):
+        if any(target["metadata"].get(key) != metadata[key] for key in ("uid", "resourceVersion", "name", "namespace")):
+            raise _ManifestApplyError(409, "Resource changed during preview. Reload the live manifest and retry.")
+    return manifest_diff(live, proposed)
 
 
 def _apply_docs(
@@ -410,9 +423,11 @@ def _apply_docs(
     create_only: bool = False,
     *,
     force_conflicts: bool = False,
-) -> list[str]:
+    include_diff: bool = False,
+) -> tuple[list[str], dict[str, Any] | None]:
     """Apply manifests with server-side apply, or create them only (existing objects are left unchanged)."""
     results = []
+    preview = None
     dyn = None if create_only else DynamicClient(api_client)
     for obj in docs:
         kind = obj["kind"]
@@ -424,7 +439,10 @@ def _apply_docs(
                 utils.create_from_dict(api_client, obj, namespace=ns, **({"dry_run": "All"} if dry_run else {}))
                 outcome = "dry-run valid" if dry_run else "created"
             else:
-                outcome = _server_side_apply(dyn, obj, namespace, dry_run, force_conflicts=force_conflicts)
+                preview = _server_side_apply(
+                    dyn, obj, namespace, dry_run, force_conflicts=force_conflicts, include_diff=include_diff
+                )
+                outcome = "dry-run valid" if dry_run else "applied"
         except FailToCreateError as e:
             exc = e.api_exceptions[0]
             if exc.status == 409:
@@ -445,12 +463,14 @@ def _apply_docs(
         if results and not dry_run:
             message += f" (already applied before failure: {', '.join(results)})"
         raise _ManifestApplyError(status, message, field_conflict=field_conflict)
-    return results
+    return results, preview
 
 
 @router.post("/apply-yaml")
 async def apply_yaml_manifest(req: ApplyYamlRequest):
     """Validate (server-side dry-run) or apply a YAML manifest to the cluster."""
+    if req.include_diff and not req.dry_run:
+        raise HTTPException(status_code=400, detail="Manifest previews require dry_run: true.")
     docs = _load_manifest_docs(req.manifest)
     metadata = docs[0]["metadata"]
     # Kubernetes accepts zero as an unconditional update, not a version precondition.
@@ -459,6 +479,7 @@ async def apply_yaml_manifest(req: ApplyYamlRequest):
         and all(isinstance(metadata.get(key), str) and metadata[key].strip() for key in ("uid", "resourceVersion"))
         and metadata["resourceVersion"].strip().strip("0") != ""
     )
+    include_diff = req.include_diff and versioned_target and (docs[0]["apiVersion"], docs[0]["kind"]) in PREVIEW_KINDS
     audit_payload = {"dry_run": req.dry_run, "force_conflicts": req.force_conflicts}
 
     try:
@@ -467,8 +488,14 @@ async def apply_yaml_manifest(req: ApplyYamlRequest):
                 400, "Force Apply requires one live object with metadata.uid and metadata.resourceVersion."
             )
         api_client = get_k8s_client().api_client
-        applied = await asyncio.to_thread(
-            _apply_docs, api_client, docs, req.namespace, req.dry_run, force_conflicts=req.force_conflicts
+        applied, preview = await asyncio.to_thread(
+            _apply_docs,
+            api_client,
+            docs,
+            req.namespace,
+            req.dry_run,
+            force_conflicts=req.force_conflicts,
+            include_diff=include_diff,
         )
     except _ManifestApplyError as e:
         if not req.dry_run:
@@ -502,4 +529,9 @@ async def apply_yaml_manifest(req: ApplyYamlRequest):
             status="success",
             message=msg,
         )
-    return {"status": "success", "dry_run": req.dry_run, "message": msg, "resources": applied}
+    response = {"status": "success", "dry_run": req.dry_run, "message": msg, "resources": applied}
+    if preview is not None:
+        response["preview"] = preview
+    elif req.include_diff:
+        response["message"] = f"{msg}. Preview requires one versioned workload, Service or Ingress from the editor."
+    return response

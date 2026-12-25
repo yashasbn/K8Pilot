@@ -87,6 +87,7 @@ main
      - 1-click "Copy YAML" and "Download .yaml" options.
      - Dark monospaced inspector with line numbers.
      - Dry-run and apply respect managed fields. A separate confirmed **Force Apply** can override an ownership conflict for one versioned resource.
+     - **Dry-Run** and **Preview override** show live and proposed field changes for versioned workloads, Services and Ingresses before applying.
 
 ---
 
