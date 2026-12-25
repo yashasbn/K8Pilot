@@ -2,7 +2,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import axios from 'axios'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ClusterReadOnlyContext } from '../lib/clusterAccess'
 import AIChat from './AIChat'
 
@@ -34,14 +34,18 @@ function renderChat(action: Record<string, unknown> = proposal, readOnly = false
 }
 
 describe('AI chat action approval', () => {
-  beforeEach(() => {
-    vi.resetAllMocks()
-    localStorage.clear()
+  // React can flush pending scroll effects during the shared afterEach cleanup.
+  beforeAll(() => {
     Element.prototype.scrollIntoView = vi.fn()
   })
 
-  afterEach(() => {
+  afterAll(() => {
     Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+  })
+
+  beforeEach(() => {
+    vi.resetAllMocks()
+    localStorage.clear()
   })
 
   it('keeps saved actions and YAML visible without allowing writes in read-only mode', async () => {
