@@ -56,6 +56,8 @@ For **read-only mode**, set `K8PILOT_READ_ONLY=true` in the untracked root `.env
 
 This blocks live Kubernetes changes, pod terminal commands, and manual and automatic healing through K8Pilot. Logs, diagnosis, scans, incident dismissal, notifications, and server-side dry-runs still work. Kubernetes may require write permissions even for dry-runs. This is an application guard, not a replacement for RBAC: it does not restrict other clients or scripts such as the smoke test.
 
+For Kubernetes-enforced limits, [bind the viewer and optional operator roles](#kubernetes-permissions) to a dedicated backend identity.
+
 Keep auto-healing off unless you want K8Pilot to modify workloads. The monitor still reports incidents in `kube-system`, `kube-public`, and `kube-node-lease`, but neither the agent nor the incident **Auto-Heal** button can restart workloads or delete pods there. This protection does not restrict separate operator actions or replace Kubernetes RBAC.
 
 The monitor also flags standalone pods, Job pods, and pods without an identifiable supported controller for manual review. Before automatically deleting a pod, it checks the owning ReplicaSet, StatefulSet, DaemonSet, or ReplicationController and requires the scanned pod UID and resource version to match. Replacement is not guaranteed. **Delete Pod** in the Pods drawer can permanently remove a pod.
@@ -67,6 +69,32 @@ In the YAML editor, **Dry-Run** compares the live workload, Service or Ingress w
 **Dry-Run** and **Apply** respect fields managed by other tools. On an ownership conflict, review the manager and field paths. Edit the YAML to avoid the conflict or select **Preview override** to see the effect of taking ownership without writing. **Force Apply** is a separate, confirmed live change. Both previews and overrides require one object with its original UID and resource version. Reload the live manifest if the object has changed.
 
 An accepted remediation leaves the incident open and pauses automatic retries for that workload, including replacement pods. New failures are still reported. After a Deployment, StatefulSet, or DaemonSet restart, a later scan can resolve the incident once it verifies the exact rollout and all replacement pods have been Ready for at least 30 seconds. Pod deletions and requests without verifiable rollout data still require manual review. Verify recovery before dismissing an incident. For older incidents without resource identities, rescan the originating cluster before attempting remediation.
+
+### Kubernetes permissions
+
+The [RBAC manifest](infra/rbac/roles.yaml) defines two ClusterRoles. It creates no accounts or bindings and does not change the backend's identity. As an administrator, verify the target context first. This example uses a new identity namespace, separate from the workloads:
+
+```bash
+kubectl config current-context
+kubectl apply -f infra/rbac/roles.yaml
+kubectl create namespace k8pilot-system
+kubectl -n k8pilot-system create serviceaccount k8pilot
+kubectl create clusterrolebinding k8pilot-viewer --clusterrole=k8pilot-viewer \
+  --serviceaccount=k8pilot-system:k8pilot
+```
+
+**Viewer** covers all namespaces because the monitor scans cluster-wide and the inventory supports all-namespace views. Pod specs, events and logs can contain sensitive information. Pair this role with `K8PILOT_READ_ONLY=true` to disable write controls. Even server-side dry-runs require the corresponding Kubernetes write permission.
+
+**Optional operator** adds scaling, rollout restarts and pod deletion. Use a **RoleBinding** in each approved workload namespace (replace `team-a` with an existing namespace), not a ClusterRoleBinding:
+
+```bash
+kubectl -n team-a create rolebinding k8pilot-operator --clusterrole=k8pilot-operator \
+  --serviceaccount=k8pilot-system:k8pilot
+```
+
+Only grant this in trusted namespaces. Kubernetes `patch` on Deployments, StatefulSets and DaemonSets permits changing the whole pod template, not just the restart annotation. Use admission policies for finer limits. Neither role directly grants access to Secrets or ConfigMaps, pod exec, namespace deletion or RBAC changes. Grants from other bindings still apply.
+
+Run the backend in `k8pilot-system` with `serviceAccountName: k8pilot` and its projected service account token, or set `KUBE_CONFIG_PATH` before starting the backend directly to a private, single-context kubeconfig using the restricted identity. Use short-lived credentials; never commit them. The Minikube launchers export their own context and **do not switch identities** when you install these roles.
 
 ## Access Points
 
@@ -96,6 +124,7 @@ K8Pilot/
 ├── infra/
 │   ├── kind/             # Kind cluster config
 │   ├── helm/             # Helm values for monitoring
+│   ├── rbac/             # Optional Kubernetes access roles
 │   └── docker/           # Additional Dockerfiles
 ├── docker-compose.yml    # Local application and dependencies
 └── Makefile              # All dev commands

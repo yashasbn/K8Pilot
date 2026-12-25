@@ -39,6 +39,8 @@ K8PILOT_API_TOKEN=<token> KUBE_CONTEXT=K8Pilot backend/.venv/bin/python scripts/
 
 It deploys broken workloads into a temporary `k8pilot-e2e` namespace, checks detection and manifest validation, verifies that a ConfigMap ownership conflict requires an explicit override, and previews a Service port change without modifying it. It deletes the namespace afterwards.
 
+Before the smoke test, the [kind CI job](.github/workflows/ci.yml) installs the [RBAC roles](infra/rbac/roles.yaml) and binds two disposable service accounts. [check_rbac.py](scripts/check_rbac.py) uses the CI administrator's `SubjectAccessReview` permission to verify both accounts' reads, write boundaries inside and outside the operator namespace, and denied operations. The application roles do not need this permission. Keep the smoke and evaluation fixtures on the disposable cluster's admin context; they create and delete namespaces.
+
 ### SRE evaluation scenarios
 
 Use a disposable cluster with access to the scenario container images. The harness

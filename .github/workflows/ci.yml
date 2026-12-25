@@ -147,6 +147,18 @@ jobs:
       - uses: helm/kind-action@v1
         with:
           cluster_name: k8pilot-e2e
+      - name: Verify viewer and namespace-scoped operator permissions
+        run: |
+          kubectl create -f infra/rbac/roles.yaml
+          kubectl create namespace k8pilot-rbac-test
+          kubectl create namespace k8pilot-workloads
+          kubectl -n k8pilot-rbac-test create serviceaccount viewer
+          kubectl -n k8pilot-rbac-test create serviceaccount operator
+          kubectl create clusterrolebinding k8pilot-test-viewers --clusterrole=k8pilot-viewer \
+            --serviceaccount=k8pilot-rbac-test:viewer --serviceaccount=k8pilot-rbac-test:operator
+          kubectl -n k8pilot-workloads create rolebinding k8pilot-test-operator \
+            --clusterrole=k8pilot-operator --serviceaccount=k8pilot-rbac-test:operator
+          python scripts/check_rbac.py
       - name: Start backend
         working-directory: backend
         run: nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > ../backend.log 2>&1 &
