@@ -58,6 +58,7 @@ main
      - Live container logs viewer (tail selector: 50, 100, 250 lines, auto-refresh, copy to clipboard).
      - Pod-specific events tab and detailed container statuses.
      - *Delete Pod* with a confirmation warning and *Diagnose with AI* with structured SRE diagnostic context.
+     - Separate Kubernetes permission checks for *Delete Pod* and *Terminal* on the selected pod.
   5. **SRE Diagnostic Intelligence & Safety**:
      - Intelligent prompt routing: separates technical SRE diagnostic requests from mutating actions.
      - Dynamic target-namespace resolution (e.g. `kube-system`).

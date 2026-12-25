@@ -15,6 +15,7 @@ from kubernetes.dynamic.exceptions import ResourceNotFoundError
 from kubernetes.stream import stream
 from kubernetes.utils import FailToCreateError
 from pydantic import BaseModel, Field
+from websocket import WebSocketBadStatusException
 
 from app.core.audit import record_audit_log
 from app.core.kubernetes import get_apps_client, get_k8s_client, require_cluster_write
@@ -320,6 +321,10 @@ def exec_in_pod(req: PodExecRequest):
             "output": output or "",
         }
     except ApiException as e:
+        # The Kubernetes stream client wraps failed WebSocket handshakes with status 0.
+        handshake = e.__context__
+        if e.status == 0 and isinstance(handshake, WebSocketBadStatusException) and handshake.status_code == 403:
+            raise HTTPException(status_code=403, detail="Kubernetes denied terminal access to this pod.") from e
         raise HTTPException(status_code=e.status or 500, detail=e.reason or str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

@@ -156,9 +156,21 @@ The [Workloads page](../../frontend/src/pages/Workloads.tsx) also calls
 [cluster route](../../backend/app/api/cluster.py) uses Kubernetes
 `SelfSubjectAccessReview` for `patch` on the named `apps/v1` resource
 (restart) and, for Deployments and StatefulSets, its `scale` subresource.
-It skips reviews in read-only mode. The UI keys decisions by context, kind,
-namespace and name, rechecks visible rows every minute and on manual refresh,
-and disables both controls while checking or if the review fails.
+
+The [pod drawer](../../frontend/src/pages/Pods.tsx) requests
+`GET /api/cluster/pod-access` only for the selected pod. It checks `delete`
+on the named core `v1` pod separately from `get` and `create` on `pods/exec`.
+The Python client uses a WebSocket GET. Kubernetes 1.35 added a
+[CREATE check](https://github.com/kubernetes/website/blob/main/content/en/docs/reference/command-line-tools-reference/feature-gates/AuthorizePodWebsocketUpgradeCreatePermission.md)
+enabled by default. The drawer conservatively requires both verbs on all
+clusters. Switching contexts closes the drawer and clears terminal state.
+
+Both pages skip reviews in read-only mode. The UI keys decisions by context,
+resource type, namespace and name, rechecks every minute and on manual refresh,
+and disables actions while checking or if the review fails, including in
+an open terminal. If Kubernetes denies a pod action with HTTP 403, the
+drawer rechecks access immediately.
+
 These are advisory checks, not authorization for future operations. Other
 controls still reflect the startup policy; Kubernetes can deny any request,
 including a server-side dry-run, even when its control is enabled.

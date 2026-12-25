@@ -8,6 +8,7 @@ from kubernetes.client.exceptions import ApiException
 from kubernetes.config.config_exception import ConfigException
 from kubernetes.utils import FailToCreateError
 from pydantic import SecretStr
+from websocket import WebSocketBadStatusException
 
 from app.api.actions import _apply_docs, _ManifestApplyError
 from app.core.config import settings
@@ -158,6 +159,79 @@ class ActionEndpointTests(unittest.IsolatedAsyncioTestCase):
             response = await api.get("/api/cluster/workload-access", params=params)
             self.assertEqual(response.json(), {"scale": False, "restart": False})
             core.assert_not_called()
+
+    async def test_pod_access_reviews_named_delete_and_both_websocket_permissions(self):
+        api = await self.enterAsyncContext(_api_client())
+        with (
+            patch.object(settings, "k8pilot_read_only", False),
+            patch("app.api.cluster.get_k8s_client") as core,
+            patch("app.api.cluster.client.AuthorizationV1Api") as auth,
+        ):
+            review = auth.return_value.create_self_subject_access_review
+            for grants, delete, execute in (
+                ({"delete"}, True, False),
+                ({"get"}, False, False),
+                ({"create"}, False, False),
+                ({"get", "create"}, False, True),
+            ):
+                with self.subTest(grants=grants):
+                    review.reset_mock()
+                    review.side_effect = lambda body, grants=grants, **kw: Mock(
+                        status=client.V1SubjectAccessReviewStatus(allowed=body.spec.resource_attributes.verb in grants)
+                    )
+                    response = await api.get("/api/cluster/pod-access?namespace=shop&name=web.0")
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    self.assertEqual(response.json(), {"delete": delete, "exec": execute})
+                    auth.assert_called_with(core.return_value.api_client)
+                    attrs = [call.args[0].spec.resource_attributes for call in review.call_args_list]
+                    for a in attrs:
+                        self.assertEqual(
+                            (a.group, a.version, a.resource, a.namespace, a.name), ("", "v1", "pods", "shop", "web.0")
+                        )
+                    if execute:
+                        self.assertCountEqual(
+                            [(a.verb, a.subresource) for a in attrs],
+                            [("delete", None), ("get", "exec"), ("create", "exec")],
+                        )
+
+    async def test_pod_access_fails_closed_on_incomplete_reviews(self):
+        api = await self.enterAsyncContext(_api_client())
+        with (
+            patch.object(settings, "k8pilot_read_only", False),
+            patch("app.api.cluster.get_k8s_client"),
+            patch("app.api.cluster.client.AuthorizationV1Api") as auth,
+        ):
+            allowed = Mock(status=client.V1SubjectAccessReviewStatus(allowed=True))
+            for failure in (Mock(status=None), ApiException(status=403), Mock(status=Mock(evaluation_error="timeout"))):
+                auth.return_value.create_self_subject_access_review.side_effect = [allowed, allowed, failure]
+                response = await api.get("/api/cluster/pod-access?namespace=shop&name=web")
+                self.assertEqual(response.status_code, 503)
+
+    async def test_pod_access_validates_targets_and_skips_reviews_in_read_only_mode(self):
+        api = await self.enterAsyncContext(_api_client())
+        url = "/api/cluster/pod-access"
+        params = {"namespace": "shop", "name": "web"}
+        with patch.object(settings, "k8pilot_read_only", True), patch("app.api.cluster.get_k8s_client") as core:
+            for invalid in ({"namespace": "_all"}, {"namespace": "a.b"}, {"name": "web/exec"}, {"name": ""}):
+                response = await api.get(url, params=params | invalid)
+                self.assertEqual(response.status_code, 422)
+            response = await api.get(url, params=params)
+            self.assertEqual(response.json(), {"delete": False, "exec": False})
+            core.assert_not_called()
+
+    async def test_exec_preserves_forbidden_websocket_handshake_after_access_is_revoked(self):
+        api = await self.enterAsyncContext(_api_client())
+        core = client.CoreV1Api(client.ApiClient(client.Configuration()))
+        error = WebSocketBadStatusException("Handshake failed with transport details", 403)
+        with (
+            patch.object(settings, "k8pilot_read_only", False),
+            patch("app.api.actions.get_k8s_client", return_value=core),
+            patch("kubernetes.stream.ws_client.create_websocket", side_effect=error),
+        ):
+            response = await api.post("/api/actions/exec", json={"namespace": "shop", "name": "web", "command": "pwd"})
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn("transport details", response.text)
 
     async def test_read_only_blocks_live_actions_before_contacting_kubernetes(self):
         api = await self.enterAsyncContext(_api_client())
