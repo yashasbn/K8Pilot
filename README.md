@@ -94,7 +94,11 @@ kubectl -n team-a create rolebinding k8pilot-operator --clusterrole=k8pilot-oper
 
 Only grant this in trusted namespaces. Kubernetes `patch` on Deployments, StatefulSets and DaemonSets permits changing the whole pod template, not just the restart annotation. Use admission policies for finer limits. Neither role directly grants access to Secrets or ConfigMaps, pod exec, namespace deletion or RBAC changes. Grants from other bindings still apply.
 
-On **Workloads**, K8Pilot checks the backend identity's access for each visible workload. Scaling and restarting are separate permissions. If a check fails, both controls stay disabled and you can still inspect YAML. Use **Refresh workloads** to recheck after changing a binding. This check does not cover manifest edits or actions on other pages. Kubernetes still authorizes each request when it runs.
+On **Workloads**, K8Pilot checks the backend identity's access for each visible workload. Scaling and restarting are separate permissions. If a check fails, both controls stay disabled and you can still inspect YAML. Use **Refresh workloads** to recheck after changing a binding.
+
+On **Pods**, opening a pod checks **Delete Pod** and **Terminal** separately. The operator role permits deletion in bound namespaces, not terminal access. The terminal requires both `get` and `create` on `pods/exec` for that pod, even on older clusters that accept `get` alone. Use **Refresh access** after a binding change. While a check is pending or unavailable, both actions stay disabled; logs, events, details and diagnosis remain available.
+
+Read-only mode takes precedence. These checks do not cover manifest edits, AI actions or incident remediation. Kubernetes still authorizes each request when it runs.
 
 Run the backend in `k8pilot-system` with `serviceAccountName: k8pilot` and its projected service account token, or set `KUBE_CONFIG_PATH` before starting the backend directly to a private, single-context kubeconfig using the restricted identity. Use short-lived credentials; never commit them. The Minikube launchers export their own context and **do not switch identities** when you install these roles.
 

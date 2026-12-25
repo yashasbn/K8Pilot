@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import axios from 'axios'
 import { useState, useEffect, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useOutletContext } from 'react-router-dom'
 import { useClusterReadOnly } from '../lib/clusterAccess'
 import {
   Terminal,
@@ -21,24 +21,29 @@ import {
 } from 'lucide-react'
 
 export default function Pods() {
+  const context = useOutletContext<string | null>()
+  return <PodList key={context} context={context} />
+}
+
+function PodList({ context }: { context: string | null }) {
   const [namespace, setNamespace] = useState('_all')
   const [podSearch, setPodSearch] = useState('')
   const [selectedPod, setSelectedPod] = useState<any | null>(null)
   const navigate = useNavigate()
 
   const { data: namespaces } = useQuery({
-    queryKey: ['namespaces'],
+    queryKey: ['namespaces', context],
     queryFn: () => axios.get('/api/cluster/namespaces').then(r => r.data),
   })
 
   const { data: podsData, isLoading: podsLoading, refetch: refetchPods } = useQuery({
-    queryKey: ['pods', namespace],
+    queryKey: ['pods', context, namespace],
     queryFn: () => axios.get(`/api/cluster/pods?namespace=${namespace}`).then(r => r.data),
     refetchInterval: 10000,
   })
 
   const { data: metricsData } = useQuery({
-    queryKey: ['cluster-metrics'],
+    queryKey: ['cluster-metrics', context],
     queryFn: () => axios.get('/api/cluster/metrics').then(r => r.data),
     refetchInterval: 10000,
   })
@@ -205,6 +210,7 @@ export default function Pods() {
             onClick={() => setSelectedPod(null)}
           />
           <PodDrawer
+            key={`${selectedPod.namespace}/${selectedPod.name}`}
             pod={selectedPod}
             metric={podMetrics[`${selectedPod.namespace}/${selectedPod.name}`]}
             onClose={() => setSelectedPod(null)}
@@ -245,6 +251,8 @@ function PhaseBadge({ phase, reason }: { phase: string; reason?: string }) {
   )
 }
 
+type PodAccess = { delete: boolean; exec: boolean }
+
 function PodDrawer({
   pod,
   metric,
@@ -258,7 +266,30 @@ function PodDrawer({
   onDeleteSuccess: () => void
   onDiagnose: (prompt: string) => void
 }) {
+  const context = useOutletContext<string | null>()
   const readOnly = useClusterReadOnly()
+  const access = useQuery({
+    queryKey: ['pod-access', context, pod.namespace, pod.name],
+    queryFn: ({ signal }) => axios.get<PodAccess>('/api/cluster/pod-access', {
+      params: { namespace: pod.namespace, name: pod.name }, signal,
+    }).then(r => r.data),
+    enabled: !readOnly,
+    retry: false,
+    gcTime: 0,
+    refetchInterval: 60000,
+  })
+  const verified = !readOnly && access.isSuccess && access.fetchStatus === 'idle' &&
+    typeof access.data?.delete === 'boolean' && typeof access.data?.exec === 'boolean'
+  const canDelete = verified && access.data?.delete === true
+  const canExec = verified && access.data?.exec === true
+  let accessNote = ''
+  if (readOnly) accessNote = 'Pod deletion and terminal disabled'
+  else if (access.isFetching) accessNote = 'Checking access...'
+  else if (!verified) accessNote = 'Access check failed'
+  else if (!canDelete && !canExec) accessNote = 'Deletion and terminal not allowed'
+  else if (!canDelete) accessNote = 'Deletion not allowed'
+  else if (!canExec) accessNote = 'Terminal not allowed'
+
   const [tab, setTab] = useState<'logs' | 'events' | 'details' | 'terminal'>('logs')
   const [tailLines, setTailLines] = useState(100)
   const [termCmd, setTermCmd] = useState('')
@@ -287,7 +318,7 @@ function PodDrawer({
   }
 
   const { data: podEventsData } = useQuery({
-    queryKey: ['pod-events', pod.namespace, pod.name],
+    queryKey: ['pod-events', context, pod.namespace, pod.name],
     queryFn: () => axios.get(`/api/cluster/events?namespace=${pod.namespace}&limit=50`).then(r => r.data),
     refetchInterval: 15000,
   })
@@ -302,7 +333,7 @@ function PodDrawer({
 
   const runTermCmd = async () => {
     const cmd = termCmd.trim()
-    if (!cmd || termRunning) return
+    if (!canExec || !cmd || termRunning) return
     setTermRunning(true)
     setTermCmd('')
     try {
@@ -313,6 +344,7 @@ function PodDrawer({
       })
       setTermHistory((prev) => [...prev, { cmd, output: resp.data.output || '(no output)' }])
     } catch (err: any) {
+      if (err.response?.status === 403) void access.refetch()
       const errMsg = err?.response?.data?.detail || err.message || 'Command failed'
       setTermHistory((prev) => [...prev, { cmd, output: errMsg, error: true }])
     } finally {
@@ -327,6 +359,7 @@ function PodDrawer({
   }
 
   const deletePod = async () => {
+    if (!canDelete || deleting) return
     if (!confirm(`Delete pod '${pod.name}' in namespace '${pod.namespace}'?\n\nDeletion may be permanent. Kubernetes may not create a replacement.`)) return
     setDeleting(true)
     try {
@@ -334,6 +367,7 @@ function PodDrawer({
       onDeleteSuccess()
       onClose()
     } catch (err: any) {
+      if (err.response?.status === 403) void access.refetch()
       alert(`Failed to delete pod: ${err?.response?.data?.detail || err.message}`)
     } finally {
       setDeleting(false)
@@ -399,13 +433,27 @@ Provide a structured technical diagnosis:
 
           <button
             onClick={deletePod}
-            disabled={readOnly || deleting}
+            disabled={!canDelete || deleting}
             className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-rose-500/10 hover:bg-rose-600 text-rose-300 hover:text-white font-medium text-xs transition-all border border-rose-500/20 disabled:opacity-50"
           >
             <Trash2 size={12} />
             <span>{deleting ? 'Deleting...' : 'Delete Pod'}</span>
           </button>
         </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 px-6 pt-2 text-xs">
+        <span role="status" className="text-amber-300">{accessNote}</span>
+        {!readOnly && (
+          <button
+            onClick={() => access.refetch()}
+            disabled={access.isFetching}
+            className="flex items-center gap-1 text-gray-400 hover:text-gray-200 disabled:opacity-50"
+          >
+            <RefreshCw size={12} />
+            Refresh access
+          </button>
+        )}
       </div>
 
       {/* Tabs Header */}
@@ -435,7 +483,7 @@ Provide a structured technical diagnosis:
 
         <button
           onClick={() => setTab('terminal')}
-          disabled={readOnly}
+          disabled={!canExec}
           className={`py-3 border-b-2 flex items-center gap-1.5 transition disabled:opacity-50 ${
             tab === 'terminal' ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-200'
           }`}
@@ -564,8 +612,8 @@ Provide a structured technical diagnosis:
           </div>
         )}
 
-        {tab === 'terminal' && readOnly && <p>Pod commands are disabled in read-only mode.</p>}
-        {tab === 'terminal' && !readOnly && (
+        {tab === 'terminal' && !canExec && <p className="text-sm text-gray-400">Pod commands are disabled.</p>}
+        {tab === 'terminal' && canExec && (
           <div className="flex flex-col h-full bg-gray-950 rounded-lg border border-gray-800 p-3 font-mono text-xs">
             <div className="flex-1 overflow-auto space-y-3 mb-3">
               {termHistory.length === 0 && (
