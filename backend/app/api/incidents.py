@@ -9,9 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.kubernetes import ClusterReadOnlyError, require_cluster_write
 from app.core.monitor import (
     ClusterHealConflict,
     ClusterScanError,
+    auto_heal_enabled,
     effective_incident_details,
     execute_self_healing,
     monitor_settings,
@@ -111,7 +113,7 @@ async def get_incident_stats(db: AsyncSession = Depends(get_db)):
         "critical": critical_count,
         "warning": warning_count,
         "resolved": resolved_count,
-        "auto_heal_enabled": monitor_settings.get("auto_heal_enabled", False),
+        "auto_heal_enabled": auto_heal_enabled(),
     }
 
 
@@ -143,6 +145,8 @@ async def heal_incident_endpoint(
             initiated_by=req.initiated_by,
         )
         return result
+    except ClusterReadOnlyError:
+        raise
     except ClusterHealConflict as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
@@ -177,12 +181,18 @@ async def dismiss_incident(
 @router.get("/settings")
 async def get_monitor_settings():
     """Get background monitor and auto-heal configuration."""
-    return {**monitor_settings, "webhook_configured": bool(settings.incident_webhook_url)}
+    return {
+        **monitor_settings,
+        "auto_heal_enabled": auto_heal_enabled(),
+        "webhook_configured": bool(settings.incident_webhook_url),
+    }
 
 
 @router.post("/settings")
 async def update_monitor_settings(update_data: MonitorSettingsUpdate):
     """Update background monitor and auto-heal configuration."""
+    if update_data.auto_heal_enabled:
+        require_cluster_write()
     if update_data.auto_heal_enabled is not None:
         monitor_settings["auto_heal_enabled"] = update_data.auto_heal_enabled
     if update_data.scan_interval_seconds is not None:

@@ -129,6 +129,22 @@ Sources: [AI route](../../backend/app/api/ai.py),
 [AI chat UI](../../frontend/src/pages/AIChat.tsx), and
 [action routes](../../backend/app/api/actions.py).
 
+## Cluster read-only mode
+
+`K8PILOT_READ_ONLY=true` is a startup setting shared across all contexts.
+The [write guard](../../backend/app/core/kubernetes.py) blocks scale, restart,
+pod deletion, pod exec, live manifest apply (including overrides), AI actions
+other than `get_logs`, incident healing and enabling auto-heal. The monitor
+also skips automatic dispatch, even if its in-memory toggle is on. Scans,
+notifications, rollout verification and local database updates continue.
+Namespace review and server-side manifest dry-runs do not persist cluster changes.
+
+The [API](../../backend/app/main.py) returns HTTP 403 for policy denials and
+records `read_only_denied` with the route template, not the request body.
+`GET /api/cluster/contexts` reports `read_only`. The UI disables write
+controls until it receives an explicit `false`; API enforcement does not
+depend on the UI. The setting does not change Kubernetes permissions.
+
 ## Manifest editing
 
 The [manifest editor](../../frontend/src/components/ManifestModal.tsx) uses

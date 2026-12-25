@@ -10,6 +10,7 @@ from kubernetes.utils import FailToCreateError
 from pydantic import SecretStr
 
 from app.api.actions import _apply_docs, _ManifestApplyError
+from app.core.config import settings
 from app.core.manifest_diff import manifest_diff
 from app.main import app
 
@@ -98,6 +99,70 @@ class ActionEndpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         self.settings.stop()
+
+    async def test_read_only_blocks_live_actions_before_contacting_kubernetes(self):
+        api = await self.enterAsyncContext(_api_client())
+        with (
+            patch.object(settings, "k8pilot_read_only", True),
+            patch("app.api.actions.get_k8s_client") as core,
+            patch("app.api.actions.get_apps_client") as apps,
+            patch("app.api.actions.record_audit_log"),
+            patch("app.api.ai._execute_action", return_value={"status": "success"}) as execute,
+            patch("app.api.ai.record_audit_log"),
+            patch("app.main.record_audit_log") as denied,
+        ):
+            for path, body in (
+                ("delete-pod", {"name": "web"}),
+                ("exec", {"name": "web", "command": "private-command"}),
+                ("scale", {"name": "web", "kind": "StatefulSet", "replicas": 0}),
+                ("restart", {"name": "web", "kind": "DaemonSet"}),
+                ("apply-yaml", {"manifest": LIVE_MANIFEST}),
+                ("apply-yaml", {"manifest": LIVE_MANIFEST, "force_conflicts": True}),
+            ):
+                with self.subTest(path=path, body=body):
+                    response = await api.post(f"/api/actions/{path}", json=body)
+                    self.assertEqual(response.status_code, 403)
+                    self.assertIn("read-only", response.json()["detail"])
+            for action in ("delete_pod", "restart", "scale", "delete_namespace", "create"):
+                with self.subTest(action=action):
+                    response = await api.post(
+                        "/api/ai/execute-action",
+                        json={"action": action, "name": "web", "manifest": LIVE_MANIFEST, "dry_run": True},
+                        headers={"X-Confirm-Namespace": "web"},
+                    )
+                    self.assertEqual(response.status_code, 403)
+            core.assert_not_called()
+            apps.assert_not_called()
+            execute.assert_not_called()
+            self.assertEqual(denied.await_count, 11)
+            self.assertNotIn("private-command", str(denied.await_args_list))
+            self.assertNotIn("color: green", str(denied.await_args_list))
+
+    async def test_read_only_keeps_logs_and_server_side_dry_run_available(self):
+        api = await self.enterAsyncContext(_api_client())
+        with (
+            patch.object(settings, "k8pilot_read_only", True),
+            patch("app.api.cluster.list_kube_contexts", return_value={"contexts": []}),
+            patch("app.api.actions.get_k8s_client") as core,
+            patch("app.api.ai.get_k8s_client", core),
+            patch("app.api.ai.record_audit_log"),
+            patch("app.api.actions.DynamicClient") as dynamic,
+        ):
+            core.return_value.read_namespaced_pod_log.return_value = "sample logs"
+            self.assertTrue((await api.get("/api/cluster/contexts")).json()["read_only"])
+            logs = await api.post("/api/actions/logs", json={"name": "web"})
+            self.assertEqual(logs.json()["logs"], "sample logs")
+            ai_logs = await api.post("/api/ai/execute-action", json={"action": "get_logs", "name": "web"})
+            self.assertIn("sample logs", ai_logs.json()["message"])
+            dyn = dynamic.return_value
+            dyn.get.return_value.to_dict.return_value = SERVICE
+            dyn.server_side_apply.return_value.to_dict.return_value = SERVICE
+            result = await api.post(
+                "/api/actions/apply-yaml",
+                json={"manifest": json.dumps(SERVICE), "dry_run": True, "include_diff": True, "force_conflicts": True},
+            )
+            self.assertEqual(result.json()["preview"]["changes"], [])
+            self.assertEqual(dyn.server_side_apply.call_args.kwargs["dry_run"], "All")
 
     async def test_non_object_manifest_is_rejected(self):
         with patch("app.api.actions.get_k8s_client"):

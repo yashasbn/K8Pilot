@@ -16,6 +16,15 @@ _k8s_available = False
 _active_context: str | None = settings.kube_context
 
 
+class ClusterReadOnlyError(Exception):
+    """The backend is configured to prevent changes to any cluster."""
+
+
+def require_cluster_write() -> None:
+    if settings.k8pilot_read_only:
+        raise ClusterReadOnlyError("K8Pilot is in read-only mode. Cluster changes and pod exec are disabled.")
+
+
 def cluster_identity(v1: client.CoreV1Api) -> str:
     configuration = v1.api_client.configuration
     ca = Path(configuration.ssl_ca_cert).read_bytes() if configuration.ssl_ca_cert else b""

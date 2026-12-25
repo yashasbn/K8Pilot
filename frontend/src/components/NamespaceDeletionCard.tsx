@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import axios from 'axios'
 import { Trash2 } from 'lucide-react'
+import { useClusterReadOnly } from '../lib/clusterAccess'
 
 interface NamespacePreview {
   name: string
@@ -17,6 +18,7 @@ interface NamespaceDeletionCardProps {
 }
 
 export default function NamespaceDeletionCard({ name, namespace, onDeny, onConfirm }: NamespaceDeletionCardProps) {
+  const readOnly = useClusterReadOnly()
   const [preview, setPreview] = useState<NamespacePreview | null>(null)
   const [reviewing, setReviewing] = useState(false)
   const [error, setError] = useState('')
@@ -57,23 +59,25 @@ export default function NamespaceDeletionCard({ name, namespace, onDeny, onConfi
         <div className="space-y-2 text-xs text-gray-200">
           <p>Cluster API server: <code className="break-all">{preview.server}</code></p>
           <p>Namespace UID: <code className="break-all">{preview.uid}</code></p>
-          <label className="block">
-            Type <strong>{preview.name}</strong> to confirm deletion
-            <input
-              autoComplete="off"
-              spellCheck={false}
-              value={typedName}
-              onChange={(event) => setTypedName(event.target.value)}
-              className="block mt-1 w-full bg-gray-950 border border-gray-600 rounded px-2 py-1.5 font-mono"
-            />
-          </label>
+          {!readOnly && (
+            <label className="block">
+              Type <strong>{preview.name}</strong> to confirm deletion
+              <input
+                autoComplete="off"
+                spellCheck={false}
+                value={typedName}
+                onChange={(event) => setTypedName(event.target.value)}
+                className="block mt-1 w-full bg-gray-950 border border-gray-600 rounded px-2 py-1.5 font-mono"
+              />
+            </label>
+          )}
         </div>
       )}
       <div className="flex justify-end gap-2 text-xs font-medium">
         <button onClick={onDeny} className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 rounded-lg">
           Deny
         </button>
-        {validTarget && (preview ? (
+        {validTarget && preview && !readOnly && (
           <button
             disabled={typedName !== preview.name}
             onClick={() => onConfirm(preview, typedName)}
@@ -81,7 +85,8 @@ export default function NamespaceDeletionCard({ name, namespace, onDeny, onConfi
           >
             Delete namespace
           </button>
-        ) : (
+        )}
+        {validTarget && !preview && (
           <button
             disabled={reviewing}
             onClick={review}
@@ -89,7 +94,7 @@ export default function NamespaceDeletionCard({ name, namespace, onDeny, onConfi
           >
             {reviewing ? 'Checking namespace...' : 'Review deletion'}
           </button>
-        ))}
+        )}
       </div>
     </div>
   )

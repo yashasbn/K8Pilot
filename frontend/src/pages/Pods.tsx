@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import axios from 'axios'
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useClusterReadOnly } from '../lib/clusterAccess'
 import {
   Terminal,
   Activity,
@@ -257,6 +258,7 @@ function PodDrawer({
   onDeleteSuccess: () => void
   onDiagnose: (prompt: string) => void
 }) {
+  const readOnly = useClusterReadOnly()
   const [tab, setTab] = useState<'logs' | 'events' | 'details' | 'terminal'>('logs')
   const [tailLines, setTailLines] = useState(100)
   const [termCmd, setTermCmd] = useState('')
@@ -397,8 +399,8 @@ Provide a structured technical diagnosis:
 
           <button
             onClick={deletePod}
-            disabled={deleting}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-rose-500/10 hover:bg-rose-600 text-rose-300 hover:text-white font-medium text-xs transition-all border border-rose-500/20"
+            disabled={readOnly || deleting}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-rose-500/10 hover:bg-rose-600 text-rose-300 hover:text-white font-medium text-xs transition-all border border-rose-500/20 disabled:opacity-50"
           >
             <Trash2 size={12} />
             <span>{deleting ? 'Deleting...' : 'Delete Pod'}</span>
@@ -433,7 +435,8 @@ Provide a structured technical diagnosis:
 
         <button
           onClick={() => setTab('terminal')}
-          className={`py-3 border-b-2 flex items-center gap-1.5 transition ${
+          disabled={readOnly}
+          className={`py-3 border-b-2 flex items-center gap-1.5 transition disabled:opacity-50 ${
             tab === 'terminal' ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-200'
           }`}
         >
@@ -561,7 +564,8 @@ Provide a structured technical diagnosis:
           </div>
         )}
 
-        {tab === 'terminal' && (
+        {tab === 'terminal' && readOnly && <p>Pod commands are disabled in read-only mode.</p>}
+        {tab === 'terminal' && !readOnly && (
           <div className="flex flex-col h-full bg-gray-950 rounded-lg border border-gray-800 p-3 font-mono text-xs">
             <div className="flex-1 overflow-auto space-y-3 mb-3">
               {termHistory.length === 0 && (

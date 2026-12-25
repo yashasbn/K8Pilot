@@ -10,8 +10,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from app.api import actions, ai, audit, cluster, health, incidents, metrics
+from app.core.audit import record_audit_log
 from app.core.config import settings
 from app.core.database import init_db
+from app.core.kubernetes import ClusterReadOnlyError
 from app.core.monitor import start_monitor, stop_monitor
 
 
@@ -39,6 +41,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "backend"])
+
+
+@app.exception_handler(ClusterReadOnlyError)
+async def read_only_handler(request: Request, exc: ClusterReadOnlyError) -> JSONResponse:
+    # Record the blocked endpoint, never a command, manifest or model-generated request body.
+    await record_audit_log(
+        action_type="read_only_denied",
+        resource_kind="Endpoint",
+        resource_name=request.scope["route"].path,
+        namespace="",
+        initiated_by="api",
+        status="failed",
+        message=str(exc),
+    )
+    return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
 @app.exception_handler(ConfigException)

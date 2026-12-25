@@ -4,6 +4,7 @@ from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from kubernetes.config.config_exception import ConfigException
 
+from app.core.config import settings
 from app.core.kubernetes import (
     get_apps_client,
     get_custom_objects_client,
@@ -76,8 +77,8 @@ def cluster_status():
 
 @router.get("/contexts")
 def get_contexts():
-    """List available kubeconfig contexts."""
-    return list_kube_contexts()
+    """List available kubeconfig contexts and the backend-wide write policy."""
+    return {**list_kube_contexts(), "read_only": settings.k8pilot_read_only}
 
 
 @router.post("/context")

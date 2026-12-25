@@ -52,6 +52,10 @@ The development stack publishes ports only on IPv4 loopback. The cluster-enabled
 
 To enable incident notifications, set `INCIDENT_WEBHOOK_URL` in the untracked root `.env` and rerun the dev command. Use an HTTPS URL for a trusted Slack, Discord, or compatible receiver: the backend sends incident titles, messages, and namespaces. The UI can test the configured webhook but never reads or changes its URL.
 
+For **read-only mode**, set `K8PILOT_READ_ONLY=true` in the untracked root `.env` and rerun the dev command, or export it before starting the backend directly. Check for **Read-only mode** above the cluster selector. The setting applies to every context and defaults to `false`. Changing it requires restarting the backend with the new configuration.
+
+This blocks live Kubernetes changes, pod terminal commands, and manual and automatic healing through K8Pilot. Logs, diagnosis, scans, incident dismissal, notifications, and server-side dry-runs still work. Kubernetes may require write permissions even for dry-runs. This is an application guard, not a replacement for RBAC: it does not restrict other clients or scripts such as the smoke test.
+
 Keep auto-healing off unless you want K8Pilot to modify workloads. The monitor still reports incidents in `kube-system`, `kube-public`, and `kube-node-lease`, but neither the agent nor the incident **Auto-Heal** button can restart workloads or delete pods there. This protection does not restrict separate operator actions or replace Kubernetes RBAC.
 
 The monitor also flags standalone pods, Job pods, and pods without an identifiable supported controller for manual review. Before automatically deleting a pod, it checks the owning ReplicaSet, StatefulSet, DaemonSet, or ReplicationController and requires the scanned pod UID and resource version to match. Replacement is not guaranteed. **Delete Pod** in the Pods drawer can permanently remove a pod.

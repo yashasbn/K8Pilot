@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import MarkdownRenderer from '../components/MarkdownRenderer'
 import NamespaceDeletionCard from '../components/NamespaceDeletionCard'
+import { useClusterReadOnly } from '../lib/clusterAccess'
 import {
   Send,
   ChevronDown,
@@ -117,6 +118,7 @@ function formatSize(bytes: number): string {
 }
 
 export default function AIChat() {
+  const readOnly = useClusterReadOnly()
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
@@ -965,7 +967,7 @@ export default function AIChat() {
                     {msg.role === 'assistant' ? (
                       <MarkdownRenderer
                         content={msg.content}
-                        onApplyYaml={async (yamlContent) => {
+                        onApplyYaml={readOnly ? undefined : async (yamlContent) => {
                           if (!confirm('Apply this YAML manifest to the cluster?')) return
                           try {
                             const resp = await axios.post('/api/ai/execute-action', {
@@ -1018,7 +1020,7 @@ export default function AIChat() {
                 <div className="max-w-[80%] bg-gray-900 border border-gray-700 rounded-xl p-4 space-y-4 shadow-xl">
                   <div className="flex items-center gap-2 text-amber-400 font-semibold text-xs uppercase tracking-wider">
                     <ShieldAlert size={16} />
-                    <span>Cluster Authorization Required</span>
+                    <span>{readOnly ? 'Read-only mode: only log requests can run' : 'Cluster Authorization Required'}</span>
                   </div>
 
                   <div className="space-y-3">
@@ -1086,7 +1088,8 @@ export default function AIChat() {
                             </button>
                             <button
                               onClick={() => executeAction(i, act, true)}
-                              className={`px-3 py-1.5 flex items-center gap-1 text-xs font-medium rounded-lg text-white transition ${
+                              disabled={readOnly && act.action !== 'get_logs'}
+                              className={`px-3 py-1.5 flex items-center gap-1 text-xs font-medium rounded-lg text-white transition disabled:opacity-50 ${
                                 isDestructive 
                                   ? 'bg-red-650 hover:bg-red-750 shadow-lg shadow-red-900/20' 
                                   : 'bg-blue-600 hover:bg-blue-700 shadow-lg shadow-blue-900/20'

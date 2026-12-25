@@ -25,7 +25,13 @@ from app.core.agent import (
 from app.core.audit import record_audit_log
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.core.kubernetes import SYSTEM_NAMESPACES, cluster_identity, get_apps_client, get_k8s_client
+from app.core.kubernetes import (
+    SYSTEM_NAMESPACES,
+    cluster_identity,
+    get_apps_client,
+    get_k8s_client,
+    require_cluster_write,
+)
 from app.models.chat import ChatMessage, ChatSession
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -607,6 +613,8 @@ def preview_namespace_deletion(req: dict):
 async def execute_action_endpoint(req: dict, x_confirm_namespace: str | None = Header(None)):
     """Execute a confirmed cluster action. Called after user approves a pending action."""
     action = req.get("action", "unknown")
+    if action != "get_logs":
+        require_cluster_write()
     namespace = req.get("namespace", "default")
     resource_name = req.get("name") or req.get("deployment") or "cluster"
     audit_payload = req

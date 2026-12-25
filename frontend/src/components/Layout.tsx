@@ -2,6 +2,7 @@ import { Outlet, Link, useLocation } from 'react-router-dom'
 import { Activity, Box, Layers, Network, MessageSquare, ShieldCheck, AlertOctagon } from 'lucide-react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
+import { ClusterReadOnlyContext } from '../lib/clusterAccess'
 
 export default function Layout() {
   const location = useLocation()
@@ -13,11 +14,14 @@ export default function Layout() {
     refetchInterval: 15000,
   })
 
-  const { data: contextData } = useQuery({
+  const { data: contextData, isError: contextError, isPending: checkingAccess } = useQuery({
     queryKey: ['cluster-contexts'],
-    queryFn: () => axios.get('/api/cluster/contexts').then((r) => r.data),
+    queryFn: () => axios.get<{ contexts: string[]; active_context: string | null; read_only: boolean }>(
+      '/api/cluster/contexts',
+    ).then((r) => r.data),
     refetchInterval: 30000,
   })
+  const readOnly = contextError || contextData?.read_only !== false
 
   const switchContextMutation = useMutation({
     mutationFn: (ctx: string) => axios.post('/api/cluster/context', { context: ctx }),
@@ -80,11 +84,19 @@ export default function Layout() {
         </div>
 
         <div className="px-2.5 py-3 rounded-lg bg-gray-800/40 border border-gray-800 text-[11px] text-gray-400 space-y-2">
+          {readOnly && (
+            <div role="status" className="flex items-center gap-2 text-amber-300">
+              <ShieldCheck size={15} className="shrink-0" />
+              {checkingAccess ? 'Checking cluster access...' : contextError || contextData?.read_only !== true
+                ? 'Access unknown. Writes disabled.'
+                : 'Read-only mode'}
+            </div>
+          )}
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
             <span className="text-gray-300 font-medium">Cluster Context</span>
           </div>
-          {contextData?.contexts?.length > 0 ? (
+          {contextData?.contexts?.length ? (
             <select
               value={contextData.active_context || ''}
               onChange={(e) => switchContextMutation.mutate(e.target.value)}
@@ -105,7 +117,9 @@ export default function Layout() {
 
       {/* Main content */}
       <main className="flex-1 overflow-auto p-6 bg-gray-950">
-        <Outlet />
+        <ClusterReadOnlyContext.Provider value={readOnly}>
+          <Outlet />
+        </ClusterReadOnlyContext.Provider>
       </main>
     </div>
   )
