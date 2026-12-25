@@ -129,6 +129,24 @@ Sources: [AI route](../../backend/app/api/ai.py),
 [AI chat UI](../../frontend/src/pages/AIChat.tsx), and
 [action routes](../../backend/app/api/actions.py).
 
+## Manifest editing
+
+The [manifest editor](../../frontend/src/components/ManifestModal.tsx) uses
+`POST /api/actions/apply-yaml` for server-side dry-run and apply. Both use
+field manager `k8pilot` without forcing conflicts by default. For a Kubernetes
+HTTP 409 with a `FieldManagerConflict` cause on one versioned object, the API
+returns the Kubernetes message in `detail` and `can_force_conflicts: true`.
+An ordinary version conflict does not enable the override.
+
+The editor clears the offer on edit. Confirming **Force Apply** sends
+`force_conflicts: true` for a live apply, not another dry-run. API clients
+can explicitly set this boolean without the UI. An override requires a
+single object with a UID and nonzero resource version, which Kubernetes
+checks when applying. Non-dry-run audit entries include the override flag,
+not the manifest contents. Multi-document applies remain sequential: a
+failure does not roll back earlier documents. AI chat's create-only path
+still leaves existing objects unchanged.
+
 ## Monitoring and incidents
 
 ```mermaid

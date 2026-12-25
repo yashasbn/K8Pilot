@@ -12,6 +12,7 @@ Environment:
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -80,6 +81,31 @@ def wait_for_detection(api: httpx.Client, expected: set[str]) -> None:
     fail(f"detected {sorted(found)}, expected {sorted(expected)}")
 
 
+def check_field_ownership(core: client.CoreV1Api, api: httpx.Client) -> None:
+    step("manifest apply respects field ownership until explicitly overridden")
+    name = "e2e-ownership"
+    live = core.create_namespaced_config_map(
+        NAMESPACE, {"metadata": {"name": name}, "data": {"color": "blue"}}, field_manager="k8pilot-smoke"
+    )
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": name, "uid": live.metadata.uid, "resourceVersion": live.metadata.resource_version},
+        "data": {"color": "green"},
+    }
+    request = {"manifest": json.dumps(manifest), "namespace": NAMESPACE}
+    for dry_run in (True, False):
+        result = api.post("/api/actions/apply-yaml", json={**request, "dry_run": dry_run})
+        if result.status_code != 409 or not result.json().get("can_force_conflicts"):
+            fail(f"expected ownership conflict (dry_run={dry_run}): {result.status_code} {result.text}")
+        if core.read_namespaced_config_map(name, NAMESPACE).metadata.resource_version != live.metadata.resource_version:
+            fail("manifest conflict modified the live ConfigMap")
+
+    retry = api.post("/api/actions/apply-yaml", json={**request, "force_conflicts": True})
+    if retry.status_code != 200 or core.read_namespaced_config_map(name, NAMESPACE).data != manifest["data"]:
+        fail(f"explicit ownership override failed: {retry.status_code} {retry.text}")
+
+
 def run_checks(core: client.CoreV1Api, apps: client.AppsV1Api, anon: httpx.Client, api: httpx.Client) -> None:
     step("waiting for backend health")
     wait_for_health(anon)
@@ -128,6 +154,8 @@ def run_checks(core: client.CoreV1Api, apps: client.AppsV1Api, anon: httpx.Clien
     bad = api.post("/api/actions/apply-yaml", json={"manifest": "kind: [", "dry_run": True})
     if bad.status_code != 400:
         fail(f"invalid YAML returned {bad.status_code}")
+
+    check_field_ownership(core, api)
 
 
 def main() -> None:

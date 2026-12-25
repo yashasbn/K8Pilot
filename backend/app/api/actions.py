@@ -7,6 +7,7 @@ from typing import Any
 
 import yaml
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 from kubernetes import utils
 from kubernetes.client.exceptions import ApiException
 from kubernetes.dynamic import DynamicClient
@@ -323,6 +324,7 @@ class ApplyYamlRequest(BaseModel):
     manifest: str
     namespace: str = "default"
     dry_run: bool = False
+    force_conflicts: bool = Field(default=False, strict=True)
     initiated_by: str = "user"
 
 
@@ -334,10 +336,25 @@ def _api_error_message(exc: ApiException) -> str:
 
 
 class _ManifestApplyError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, *, field_conflict: bool = False):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.field_conflict = field_conflict
+
+
+def _is_field_conflict(exc: ApiException) -> bool:
+    if exc.status != 409:
+        return False
+    try:
+        body = json.loads(exc.body)
+    except (TypeError, ValueError):
+        return False
+    details = body.get("details") if isinstance(body, dict) else None
+    causes = details.get("causes") if isinstance(details, dict) else None
+    return isinstance(causes, list) and any(
+        isinstance(cause, dict) and cause.get("reason") == "FieldManagerConflict" for cause in causes
+    )
 
 
 def _load_manifest_docs(manifest: str) -> list[dict[str, Any]]:
@@ -364,7 +381,9 @@ def _load_manifest_docs(manifest: str) -> list[dict[str, Any]]:
     return docs
 
 
-def _server_side_apply(dyn: DynamicClient, obj: dict[str, Any], namespace: str, dry_run: bool) -> str:
+def _server_side_apply(
+    dyn: DynamicClient, obj: dict[str, Any], namespace: str, dry_run: bool, *, force_conflicts: bool
+) -> str:
     body = {k: v for k, v in obj.items() if k != "status"}
     body["metadata"] = {k: v for k, v in obj["metadata"].items() if k != "managedFields"}
     resource = dyn.resources.get(api_version=obj["apiVersion"], kind=obj["kind"])
@@ -377,14 +396,20 @@ def _server_side_apply(dyn: DynamicClient, obj: dict[str, Any], namespace: str, 
         body=body,
         namespace=body["metadata"].get("namespace"),
         field_manager="k8pilot",
-        force_conflicts=True,
+        force_conflicts=force_conflicts,
         dry_run="All" if dry_run else None,
     )
     return "dry-run valid" if dry_run else "applied"
 
 
 def _apply_docs(
-    api_client, docs: list[dict[str, Any]], namespace: str, dry_run: bool, create_only: bool = False
+    api_client,
+    docs: list[dict[str, Any]],
+    namespace: str,
+    dry_run: bool,
+    create_only: bool = False,
+    *,
+    force_conflicts: bool = False,
 ) -> list[str]:
     """Apply manifests with server-side apply, or create them only (existing objects are left unchanged)."""
     results = []
@@ -393,12 +418,13 @@ def _apply_docs(
         kind = obj["kind"]
         name = obj["metadata"]["name"]
         ns = obj["metadata"].get("namespace") or namespace
+        field_conflict = False
         try:
             if create_only:
                 utils.create_from_dict(api_client, obj, namespace=ns, **({"dry_run": "All"} if dry_run else {}))
                 outcome = "dry-run valid" if dry_run else "created"
             else:
-                outcome = _server_side_apply(dyn, obj, namespace, dry_run)
+                outcome = _server_side_apply(dyn, obj, namespace, dry_run, force_conflicts=force_conflicts)
         except FailToCreateError as e:
             exc = e.api_exceptions[0]
             if exc.status == 409:
@@ -409,6 +435,7 @@ def _apply_docs(
         except ApiException as exc:
             message = f"{kind}/{name}: {_api_error_message(exc)}"
             status = exc.status or 400
+            field_conflict = _is_field_conflict(exc)
         except (AttributeError, ResourceNotFoundError):
             message = f"{kind}/{name}: unsupported resource kind '{obj['apiVersion']}/{kind}'"
             status = 400
@@ -417,7 +444,7 @@ def _apply_docs(
             continue
         if results and not dry_run:
             message += f" (already applied before failure: {', '.join(results)})"
-        raise _ManifestApplyError(status, message)
+        raise _ManifestApplyError(status, message, field_conflict=field_conflict)
     return results
 
 
@@ -425,10 +452,24 @@ def _apply_docs(
 async def apply_yaml_manifest(req: ApplyYamlRequest):
     """Validate (server-side dry-run) or apply a YAML manifest to the cluster."""
     docs = _load_manifest_docs(req.manifest)
-    api_client = get_k8s_client().api_client
+    metadata = docs[0]["metadata"]
+    # Kubernetes accepts zero as an unconditional update, not a version precondition.
+    versioned_target = (
+        len(docs) == 1
+        and all(isinstance(metadata.get(key), str) and metadata[key].strip() for key in ("uid", "resourceVersion"))
+        and metadata["resourceVersion"].strip().strip("0") != ""
+    )
+    audit_payload = {"dry_run": req.dry_run, "force_conflicts": req.force_conflicts}
 
     try:
-        applied = await asyncio.to_thread(_apply_docs, api_client, docs, req.namespace, req.dry_run)
+        if req.force_conflicts and not versioned_target:
+            raise _ManifestApplyError(
+                400, "Force Apply requires one live object with metadata.uid and metadata.resourceVersion."
+            )
+        api_client = get_k8s_client().api_client
+        applied = await asyncio.to_thread(
+            _apply_docs, api_client, docs, req.namespace, req.dry_run, force_conflicts=req.force_conflicts
+        )
     except _ManifestApplyError as e:
         if not req.dry_run:
             await record_audit_log(
@@ -437,10 +478,12 @@ async def apply_yaml_manifest(req: ApplyYamlRequest):
                 resource_name="yaml",
                 namespace=req.namespace,
                 initiated_by=req.initiated_by,
-                payload={"dry_run": req.dry_run},
+                payload=audit_payload,
                 status="failed",
                 message=e.message,
             )
+        if e.field_conflict and versioned_target and not req.force_conflicts:
+            return JSONResponse(status_code=409, content={"detail": e.message, "can_force_conflicts": True})
         raise HTTPException(status_code=e.status, detail=e.message)
 
     msg = (
@@ -455,7 +498,7 @@ async def apply_yaml_manifest(req: ApplyYamlRequest):
             resource_name=", ".join(applied),
             namespace=req.namespace,
             initiated_by=req.initiated_by,
-            payload={"dry_run": req.dry_run},
+            payload=audit_payload,
             status="success",
             message=msg,
         )

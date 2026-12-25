@@ -86,6 +86,7 @@ main
      - Cleaned-up YAML output (automatic stripping of cluster internal `managedFields`).
      - 1-click "Copy YAML" and "Download .yaml" options.
      - Dark monospaced inspector with line numbers.
+     - Dry-run and apply respect managed fields. A separate confirmed **Force Apply** can override an ownership conflict for one versioned resource.
 
 ---
 
