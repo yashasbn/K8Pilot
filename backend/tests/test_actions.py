@@ -100,6 +100,65 @@ class ActionEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.settings.stop()
 
+    async def test_workload_access_reviews_exact_resource_and_scale_subresource(self):
+        api = await self.enterAsyncContext(_api_client())
+        with (
+            patch.object(settings, "k8pilot_read_only", False),
+            patch("app.api.cluster.get_k8s_client") as core,
+            patch("app.api.cluster.client.AuthorizationV1Api") as auth,
+        ):
+            review = auth.return_value.create_self_subject_access_review
+            review.side_effect = lambda body, **kw: Mock(
+                status=client.V1SubjectAccessReviewStatus(allowed=body.spec.resource_attributes.subresource == "scale")
+            )
+            for kind, resource in (
+                ("Deployment", "deployments"),
+                ("StatefulSet", "statefulsets"),
+                ("DaemonSet", "daemonsets"),
+            ):
+                with self.subTest(kind=kind):
+                    review.reset_mock()
+                    response = await api.get(
+                        "/api/cluster/workload-access", params={"kind": kind, "namespace": "shop", "name": "web"}
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json(), {"scale": kind != "DaemonSet", "restart": False})
+                    auth.assert_called_with(core.return_value.api_client)
+                    attrs = [call.args[0].spec.resource_attributes for call in review.call_args_list]
+                    self.assertCountEqual(
+                        [a.subresource for a in attrs], [None] if kind == "DaemonSet" else [None, "scale"]
+                    )
+                    for a in attrs:
+                        self.assertEqual((a.verb, a.group, a.version, a.resource), ("patch", "apps", "v1", resource))
+                        self.assertEqual((a.namespace, a.name), ("shop", "web"))
+
+    async def test_workload_access_does_not_turn_review_failures_into_grants(self):
+        api = await self.enterAsyncContext(_api_client())
+        url = "/api/cluster/workload-access?kind=Deployment&namespace=shop&name=web"
+        with (
+            patch.object(settings, "k8pilot_read_only", False),
+            patch("app.api.cluster.get_k8s_client"),
+            patch("app.api.cluster.client.AuthorizationV1Api") as auth,
+        ):
+            review = auth.return_value.create_self_subject_access_review
+            review.return_value.status = None
+            self.assertEqual((await api.get(url)).status_code, 503)
+            review.return_value.status = client.V1SubjectAccessReviewStatus(allowed=True, evaluation_error="incomplete")
+            self.assertEqual((await api.get(url)).status_code, 503)
+            review.side_effect = ApiException(status=403, reason="Cannot create self reviews")
+            self.assertEqual((await api.get(url)).status_code, 503)
+
+    async def test_workload_access_rejects_ambiguous_targets_and_skips_reviews_in_read_only_mode(self):
+        api = await self.enterAsyncContext(_api_client())
+        params = {"kind": "Deployment", "namespace": "shop", "name": "web"}
+        with patch.object(settings, "k8pilot_read_only", True), patch("app.api.cluster.get_k8s_client") as core:
+            for invalid in ({"kind": "Pod"}, {"namespace": "_all"}, {"name": ""}, {"name": "web/scale"}):
+                response = await api.get("/api/cluster/workload-access", params=params | invalid)
+                self.assertEqual(response.status_code, 422)
+            response = await api.get("/api/cluster/workload-access", params=params)
+            self.assertEqual(response.json(), {"scale": False, "restart": False})
+            core.assert_not_called()
+
     async def test_read_only_blocks_live_actions_before_contacting_kubernetes(self):
         api = await self.enterAsyncContext(_api_client())
         with (

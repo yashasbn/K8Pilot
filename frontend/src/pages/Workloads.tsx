@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useOutletContext } from 'react-router-dom'
 import axios from 'axios'
 import {
   Layers,
@@ -58,8 +59,68 @@ interface DaemonSetItem {
   created_at: string
 }
 
-export default function Workloads() {
+type WorkloadAccess = { scale: boolean; restart: boolean }
+
+function WorkloadRow({ kind, workload: { name, namespace }, children }: {
+  kind: 'Deployment' | 'StatefulSet' | 'DaemonSet'
+  workload: { name: string; namespace: string }
+  children: (access: WorkloadAccess) => ReactNode
+}) {
+  const context = useOutletContext<string | null>()
   const readOnly = useClusterReadOnly()
+  const row = useRef<HTMLTableRowElement>(null)
+  const [visible, setVisible] = useState(typeof IntersectionObserver === 'undefined')
+
+  // Avoid reviewing every workload in a large all-namespaces inventory.
+  useEffect(() => {
+    if (!row.current || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting), { rootMargin: '120px' })
+    observer.observe(row.current)
+    return () => observer.disconnect()
+  }, [])
+
+  const enabled = visible && !readOnly
+  const access = useQuery({
+    queryKey: ['workload-access', context, kind, namespace, name],
+    queryFn: ({ signal }) => axios.get<WorkloadAccess>('/api/cluster/workload-access', {
+      params: { kind, namespace, name }, signal,
+    }).then((r) => r.data),
+    enabled,
+    retry: false,
+    gcTime: 0,
+    refetchInterval: 60000,
+  })
+  const verified = enabled && access.isSuccess && access.fetchStatus === 'idle' &&
+    typeof access.data?.scale === 'boolean' && typeof access.data?.restart === 'boolean'
+  const scale = verified && access.data?.scale === true
+  const restart = verified && access.data?.restart === true
+  let note = ''
+  if (enabled) {
+    if (access.isFetching) note = 'Checking access...'
+    else if (!verified) note = 'Access check failed'
+    else if (!scale && !restart && kind !== 'DaemonSet') note = 'Scale and restart not allowed'
+    else if (!restart) note = 'Restart not allowed'
+    else if (!scale && kind !== 'DaemonSet') note = 'Scale not allowed'
+  }
+
+  return (
+    <tr ref={row} className="hover:bg-gray-800/40 transition">
+      <td className="py-3 px-4">
+        <div className="font-semibold text-white">{name}</div>
+        <div className="text-gray-400 font-mono text-[11px]">{namespace}</div>
+        {note && <div className="text-amber-300 text-[11px]">{note}</div>}
+      </td>
+      {children({ scale, restart })}
+    </tr>
+  )
+}
+
+export default function Workloads() {
+  const context = useOutletContext<string | null>()
+  return <WorkloadList key={context} context={context} />
+}
+
+function WorkloadList({ context }: { context: string | null }) {
   const queryClient = useQueryClient()
   const [namespace, setNamespace] = useState('_all')
   const [activeTab, setActiveTab] = useState<TabType>('deployments')
@@ -77,7 +138,7 @@ export default function Workloads() {
 
   // Namespaces query
   const { data: namespaces } = useQuery({
-    queryKey: ['namespaces'],
+    queryKey: ['namespaces', context],
     queryFn: () => axios.get('/api/cluster/namespaces').then((r) => r.data),
   })
 
@@ -88,7 +149,7 @@ export default function Workloads() {
     refetch,
     isFetching,
   } = useQuery({
-    queryKey: ['workloads', namespace],
+    queryKey: ['workloads', context, namespace],
     queryFn: () =>
       axios.get(`/api/cluster/workloads?namespace=${namespace}`).then((r) => r.data),
     refetchInterval: 10000,
@@ -139,7 +200,7 @@ export default function Workloads() {
       kind: string
       ns: string
     }) => {
-      setRestartingMap((prev) => ({ ...prev, [`${kind}-${ns}-${name}`]: true }))
+      setRestartingMap((prev) => ({ ...prev, [`${kind}/${ns}/${name}`]: true }))
       return axios.post('/api/actions/restart', {
         name,
         deployment: name,
@@ -150,7 +211,7 @@ export default function Workloads() {
     onSuccess: (_, variables) => {
       setRestartingMap((prev) => ({
         ...prev,
-        [`${variables.kind}-${variables.ns}-${variables.name}`]: false,
+        [`${variables.kind}/${variables.ns}/${variables.name}`]: false,
       }))
       setSuccessToast(`Triggered rollout restart for ${variables.kind} '${variables.name}'`)
       setTimeout(() => setSuccessToast(null), 3000)
@@ -159,28 +220,18 @@ export default function Workloads() {
     onError: (err: any, variables) => {
       setRestartingMap((prev) => ({
         ...prev,
-        [`${variables.kind}-${variables.ns}-${variables.name}`]: false,
+        [`${variables.kind}/${variables.ns}/${variables.name}`]: false,
       }))
       alert(`Restart failed: ${err?.response?.data?.detail || err.message}`)
     },
   })
 
-  const getTargetReplicas = (key: string, current: number) => {
-    return !readOnly && scalingMap[key] !== undefined ? scalingMap[key] : current
-  }
-
   const setTargetReplicas = (key: string, val: number) => {
     setScalingMap((prev) => ({ ...prev, [key]: Math.max(0, val) }))
   }
 
-  const handleApplyScale = (name: string, kind: string, ns: string, current: number) => {
-    const key = `${kind}-${ns}-${name}`
-    const target = getTargetReplicas(key, current)
-    scaleMutation.mutate({ name, kind, ns, replicas: target })
-  }
-
   // Filter items
-  const filterList = (items: any[]) =>
+  const filterList = <T extends { name: string }>(items: T[]) =>
     items.filter((item) =>
       item.name.toLowerCase().includes(search.toLowerCase())
     )
@@ -239,7 +290,10 @@ export default function Workloads() {
 
           {/* Refresh Button */}
           <button
-            onClick={() => refetch()}
+            onClick={() => {
+              refetch()
+              queryClient.invalidateQueries({ queryKey: ['workload-access', context] })
+            }}
             disabled={isFetching}
             className="p-2 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded-lg text-gray-400 hover:text-white transition disabled:opacity-50"
             title="Refresh workloads"
@@ -319,21 +373,14 @@ export default function Workloads() {
                       </tr>
                     ) : (
                       filteredDeployments.map((dep) => {
-                        const key = `Deployment-${dep.namespace}-${dep.name}`
-                        const targetVal = getTargetReplicas(key, dep.replicas)
-                        const isModified = targetVal !== dep.replicas
+                        const key = `Deployment/${dep.namespace}/${dep.name}`
+                        const targetVal = scalingMap[key] ?? dep.replicas
                         const isRestarting = restartingMap[key] || false
                         const isAllReady = dep.ready === dep.replicas && dep.replicas > 0
 
                         return (
-                          <tr key={key} className="hover:bg-gray-800/40 transition">
-                            <td className="py-3 px-4">
-                              <div className="font-semibold text-white">{dep.name}</div>
-                              <div className="text-gray-400 font-mono text-[11px]">
-                                {dep.namespace}
-                              </div>
-                            </td>
-
+                          <WorkloadRow key={key} kind="Deployment" workload={dep}>
+                            {({ scale, restart }) => <>
                             <td className="py-3 px-4">
                               <div className="flex items-center gap-2">
                                 <span
@@ -359,7 +406,7 @@ export default function Workloads() {
                             </td>
 
                             <td className="py-3 px-4">
-                              <fieldset disabled={readOnly} className="flex items-center gap-1.5 disabled:opacity-50">
+                              <fieldset disabled={!scale} className="flex items-center gap-1.5 disabled:opacity-50">
                                 <button
                                   onClick={() => setTargetReplicas(key, targetVal - 1)}
                                   disabled={targetVal <= 0}
@@ -369,7 +416,7 @@ export default function Workloads() {
                                   <Minus size={13} />
                                 </button>
                                 <span className="w-8 text-center font-mono font-semibold text-white bg-gray-950 px-2 py-0.5 rounded border border-gray-800">
-                                  {targetVal}
+                                  {scale ? targetVal : dep.replicas}
                                 </span>
                                 <button
                                   onClick={() => setTargetReplicas(key, targetVal + 1)}
@@ -379,16 +426,11 @@ export default function Workloads() {
                                   <Plus size={13} />
                                 </button>
 
-                                {isModified && (
+                                {scale && targetVal !== dep.replicas && (
                                   <button
-                                    onClick={() =>
-                                      handleApplyScale(
-                                        dep.name,
-                                        'Deployment',
-                                        dep.namespace,
-                                        dep.replicas
-                                      )
-                                    }
+                                    onClick={() => scaleMutation.mutate({
+                                      name: dep.name, kind: 'Deployment', ns: dep.namespace, replicas: targetVal,
+                                    })}
                                     disabled={scaleMutation.isPending}
                                     className="ml-2 px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded font-medium text-[11px] transition shadow flex items-center gap-1"
                                   >
@@ -426,7 +468,7 @@ export default function Workloads() {
                                       ns: dep.namespace,
                                     })
                                   }
-                                  disabled={readOnly || isRestarting}
+                                  disabled={!restart || isRestarting}
                                   className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] font-medium transition disabled:opacity-50"
                                   title="Rollout Restart Deployment"
                                 >
@@ -453,7 +495,8 @@ export default function Workloads() {
                                 </button>
                               </div>
                             </td>
-                          </tr>
+                            </>}
+                          </WorkloadRow>
                         )
                       })
                     )}
@@ -486,21 +529,14 @@ export default function Workloads() {
                       </tr>
                     ) : (
                       filteredStatefulSets.map((sts) => {
-                        const key = `StatefulSet-${sts.namespace}-${sts.name}`
-                        const targetVal = getTargetReplicas(key, sts.replicas)
-                        const isModified = targetVal !== sts.replicas
+                        const key = `StatefulSet/${sts.namespace}/${sts.name}`
+                        const targetVal = scalingMap[key] ?? sts.replicas
                         const isRestarting = restartingMap[key] || false
                         const isAllReady = sts.ready === sts.replicas && sts.replicas > 0
 
                         return (
-                          <tr key={key} className="hover:bg-gray-800/40 transition">
-                            <td className="py-3 px-4">
-                              <div className="font-semibold text-white">{sts.name}</div>
-                              <div className="text-gray-400 font-mono text-[11px]">
-                                {sts.namespace}
-                              </div>
-                            </td>
-
+                          <WorkloadRow key={key} kind="StatefulSet" workload={sts}>
+                            {({ scale, restart }) => <>
                             <td className="py-3 px-4">
                               <div className="flex items-center gap-2">
                                 <span
@@ -526,7 +562,7 @@ export default function Workloads() {
                             </td>
 
                             <td className="py-3 px-4">
-                              <fieldset disabled={readOnly} className="flex items-center gap-1.5 disabled:opacity-50">
+                              <fieldset disabled={!scale} className="flex items-center gap-1.5 disabled:opacity-50">
                                 <button
                                   onClick={() => setTargetReplicas(key, targetVal - 1)}
                                   disabled={targetVal <= 0}
@@ -536,7 +572,7 @@ export default function Workloads() {
                                   <Minus size={13} />
                                 </button>
                                 <span className="w-8 text-center font-mono font-semibold text-white bg-gray-950 px-2 py-0.5 rounded border border-gray-800">
-                                  {targetVal}
+                                  {scale ? targetVal : sts.replicas}
                                 </span>
                                 <button
                                   onClick={() => setTargetReplicas(key, targetVal + 1)}
@@ -546,16 +582,11 @@ export default function Workloads() {
                                   <Plus size={13} />
                                 </button>
 
-                                {isModified && (
+                                {scale && targetVal !== sts.replicas && (
                                   <button
-                                    onClick={() =>
-                                      handleApplyScale(
-                                        sts.name,
-                                        'StatefulSet',
-                                        sts.namespace,
-                                        sts.replicas
-                                      )
-                                    }
+                                    onClick={() => scaleMutation.mutate({
+                                      name: sts.name, kind: 'StatefulSet', ns: sts.namespace, replicas: targetVal,
+                                    })}
                                     disabled={scaleMutation.isPending}
                                     className="ml-2 px-2.5 py-1 bg-purple-600 hover:bg-purple-500 text-white rounded font-medium text-[11px] transition shadow flex items-center gap-1"
                                   >
@@ -593,7 +624,7 @@ export default function Workloads() {
                                       ns: sts.namespace,
                                     })
                                   }
-                                  disabled={readOnly || isRestarting}
+                                  disabled={!restart || isRestarting}
                                   className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] font-medium transition disabled:opacity-50"
                                   title="Rollout Restart StatefulSet"
                                 >
@@ -620,7 +651,8 @@ export default function Workloads() {
                                 </button>
                               </div>
                             </td>
-                          </tr>
+                            </>}
+                          </WorkloadRow>
                         )
                       })
                     )}
@@ -652,19 +684,13 @@ export default function Workloads() {
                       </tr>
                     ) : (
                       filteredDaemonSets.map((ds) => {
-                        const key = `DaemonSet-${ds.namespace}-${ds.name}`
+                        const key = `DaemonSet/${ds.namespace}/${ds.name}`
                         const isRestarting = restartingMap[key] || false
                         const isAllReady = ds.ready === ds.desired && ds.desired > 0
 
                         return (
-                          <tr key={key} className="hover:bg-gray-800/40 transition">
-                            <td className="py-3 px-4">
-                              <div className="font-semibold text-white">{ds.name}</div>
-                              <div className="text-gray-400 font-mono text-[11px]">
-                                {ds.namespace}
-                              </div>
-                            </td>
-
+                          <WorkloadRow key={key} kind="DaemonSet" workload={ds}>
+                            {({ restart }) => <>
                             <td className="py-3 px-4">
                               <div className="flex items-center gap-2">
                                 <span
@@ -712,7 +738,7 @@ export default function Workloads() {
                                       ns: ds.namespace,
                                     })
                                   }
-                                  disabled={readOnly || isRestarting}
+                                  disabled={!restart || isRestarting}
                                   className="flex items-center gap-1 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] font-medium transition disabled:opacity-50"
                                   title="Rollout Restart DaemonSet"
                                 >
@@ -739,7 +765,8 @@ export default function Workloads() {
                                 </button>
                               </div>
                             </td>
-                          </tr>
+                            </>}
+                          </WorkloadRow>
                         )
                       })
                     )}

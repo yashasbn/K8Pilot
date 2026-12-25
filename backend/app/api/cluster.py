@@ -1,5 +1,7 @@
+from typing import Literal
+
 import yaml
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from kubernetes.config.config_exception import ConfigException
@@ -16,6 +18,7 @@ from app.core.kubernetes import (
 )
 
 router = APIRouter(prefix="/cluster", tags=["cluster"])
+_DNS_LABEL = r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?"
 
 
 def _parse_cpu(val: str | int | float) -> float:
@@ -410,6 +413,44 @@ def list_deployments(namespace: str = "default"):
         return {"deployments": [], "cluster_connected": False}
     except ApiException as e:
         raise HTTPException(status_code=e.status, detail=e.reason)
+
+
+@router.get("/workload-access")
+def workload_access(
+    response: Response,
+    kind: Literal["Deployment", "StatefulSet", "DaemonSet"],
+    namespace: str = Query(..., max_length=63, pattern=rf"^{_DNS_LABEL}$"),
+    name: str = Query(..., max_length=253, pattern=rf"^{_DNS_LABEL}(?:\.{_DNS_LABEL})*$"),
+) -> dict[str, bool]:
+    """Review the backend identity's scale and restart permissions for one named workload."""
+    response.headers["Cache-Control"] = "no-store"
+    if settings.k8pilot_read_only:
+        return {"scale": False, "restart": False}
+
+    auth = client.AuthorizationV1Api(get_k8s_client().api_client)
+
+    def can_patch(subresource: str | None = None) -> bool:
+        attributes = client.V1ResourceAttributes(
+            group="apps",
+            version="v1",
+            resource=f"{kind.lower()}s",
+            subresource=subresource,
+            namespace=namespace,
+            name=name,
+            verb="patch",
+        )
+        review = client.V1SelfSubjectAccessReview(
+            spec=client.V1SelfSubjectAccessReviewSpec(resource_attributes=attributes)
+        )
+        try:
+            status = auth.create_self_subject_access_review(review, _request_timeout=(3, 10)).status
+        except ApiException as exc:
+            raise HTTPException(status_code=503, detail="Kubernetes access review unavailable.") from exc
+        if not status or status.evaluation_error or not isinstance(status.allowed, bool):
+            raise HTTPException(status_code=503, detail="Kubernetes could not determine workload permissions.")
+        return status.allowed and not status.denied
+
+    return {"scale": kind != "DaemonSet" and can_patch("scale"), "restart": can_patch()}
 
 
 @router.get("/workloads")
