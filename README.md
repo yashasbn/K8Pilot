@@ -98,7 +98,9 @@ On **Workloads**, K8Pilot checks the backend identity's access for each visible 
 
 On **Pods**, opening a pod checks **Delete Pod** and **Terminal** separately. The operator role permits deletion in bound namespaces, not terminal access. The terminal requires both `get` and `create` on `pods/exec` for that pod, even on older clusters that accept `get` alone. Use **Refresh access** after a binding change. While a check is pending or unavailable, both actions stay disabled; logs, events, details and diagnosis remain available.
 
-Read-only mode takes precedence. These checks do not cover manifest edits, AI actions or incident remediation. Kubernetes still authorizes each request when it runs.
+In **AI Assistant**, proposals to scale or restart a Deployment or delete a pod use the same checks before **Confirm & Run** becomes available. Saved chats are checked against the **current** context, not the one where the conversation started. Check the displayed target before confirming. An omitted namespace means `default`. Use **Refresh access** after a binding changes. **Deny** remains available even if the check fails.
+
+Read-only mode takes precedence. These permission checks do not cover manifests, namespace deletion or incident remediation. Kubernetes still authorizes each request when it runs.
 
 Run the backend in `k8pilot-system` with `serviceAccountName: k8pilot` and its projected service account token, or set `KUBE_CONFIG_PATH` before starting the backend directly to a private, single-context kubeconfig using the restricted identity. Use short-lived credentials; never commit them. The Minikube launchers export their own context and **do not switch identities** when you install these roles.
 

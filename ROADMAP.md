@@ -106,6 +106,7 @@ main
      - Alembic migration environment initialized, revision generated, and stamped at `head`.
   2. **Persistent AI Chat Sessions (`/ai`)**:
      - Conversation history preserved across browser refreshes and sessions.
+     - Live permission checks for Deployment scale, restart and pod deletion proposals in new and restored chats.
      - Collapsible History sidebar with list of previous sessions, message counts, and timestamps.
      - 1-click "+ New" conversation creation.
      - Multi-turn conversation context injection into LLM prompts.
