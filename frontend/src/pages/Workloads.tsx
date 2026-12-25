@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useOutletContext } from 'react-router-dom'
 import axios from 'axios'
@@ -18,7 +18,7 @@ import {
   Check,
 } from 'lucide-react'
 import ManifestModal from '../components/ManifestModal'
-import { useClusterReadOnly } from '../lib/clusterAccess'
+import { useNearViewport, useResourceAccess } from '../lib/clusterAccess'
 
 type TabType = 'deployments' | 'statefulsets' | 'daemonsets'
 
@@ -66,34 +66,9 @@ function WorkloadRow({ kind, workload: { name, namespace }, children }: {
   workload: { name: string; namespace: string }
   children: (access: WorkloadAccess) => ReactNode
 }) {
-  const context = useOutletContext<string | null>()
-  const readOnly = useClusterReadOnly()
-  const row = useRef<HTMLTableRowElement>(null)
-  const [visible, setVisible] = useState(typeof IntersectionObserver === 'undefined')
-
-  // Avoid reviewing every workload in a large all-namespaces inventory.
-  useEffect(() => {
-    if (!row.current || typeof IntersectionObserver === 'undefined') return
-    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting), { rootMargin: '120px' })
-    observer.observe(row.current)
-    return () => observer.disconnect()
-  }, [])
-
-  const enabled = visible && !readOnly
-  const access = useQuery({
-    queryKey: ['workload-access', context, kind, namespace, name],
-    queryFn: ({ signal }) => axios.get<WorkloadAccess>('/api/cluster/workload-access', {
-      params: { kind, namespace, name }, signal,
-    }).then((r) => r.data),
-    enabled,
-    retry: false,
-    gcTime: 0,
-    refetchInterval: 60000,
-  })
-  const verified = enabled && access.isSuccess && access.fetchStatus === 'idle' &&
-    typeof access.data?.scale === 'boolean' && typeof access.data?.restart === 'boolean'
-  const scale = verified && access.data?.scale === true
-  const restart = verified && access.data?.restart === true
+  const { ref: row, visible } = useNearViewport<HTMLTableRowElement>()
+  const access = useResourceAccess({ kind, namespace, name }, visible)
+  const { enabled, verified, scale, restart } = access
   let note = ''
   if (enabled) {
     if (access.isFetching) note = 'Checking access...'

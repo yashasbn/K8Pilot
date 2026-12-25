@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import axios from 'axios'
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate, useOutletContext } from 'react-router-dom'
-import { useClusterReadOnly } from '../lib/clusterAccess'
+import { useResourceAccess } from '../lib/clusterAccess'
 import {
   Terminal,
   Activity,
@@ -251,8 +251,6 @@ function PhaseBadge({ phase, reason }: { phase: string; reason?: string }) {
   )
 }
 
-type PodAccess = { delete: boolean; exec: boolean }
-
 function PodDrawer({
   pod,
   metric,
@@ -266,22 +264,8 @@ function PodDrawer({
   onDeleteSuccess: () => void
   onDiagnose: (prompt: string) => void
 }) {
-  const context = useOutletContext<string | null>()
-  const readOnly = useClusterReadOnly()
-  const access = useQuery({
-    queryKey: ['pod-access', context, pod.namespace, pod.name],
-    queryFn: ({ signal }) => axios.get<PodAccess>('/api/cluster/pod-access', {
-      params: { namespace: pod.namespace, name: pod.name }, signal,
-    }).then(r => r.data),
-    enabled: !readOnly,
-    retry: false,
-    gcTime: 0,
-    refetchInterval: 60000,
-  })
-  const verified = !readOnly && access.isSuccess && access.fetchStatus === 'idle' &&
-    typeof access.data?.delete === 'boolean' && typeof access.data?.exec === 'boolean'
-  const canDelete = verified && access.data?.delete === true
-  const canExec = verified && access.data?.exec === true
+  const access = useResourceAccess({ kind: 'Pod', namespace: pod.namespace, name: pod.name })
+  const { context, readOnly, verified, delete: canDelete, exec: canExec } = access
   let accessNote = ''
   if (readOnly) accessNote = 'Pod deletion and terminal disabled'
   else if (access.isFetching) accessNote = 'Checking access...'

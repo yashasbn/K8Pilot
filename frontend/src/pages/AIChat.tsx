@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
+import ActionCard, { type PendingAction } from '../components/ActionCard'
 import MarkdownRenderer from '../components/MarkdownRenderer'
 import NamespaceDeletionCard from '../components/NamespaceDeletionCard'
 import { useClusterReadOnly } from '../lib/clusterAccess'
@@ -17,12 +18,8 @@ import {
   EyeOff,
   Sparkles,
   ShieldAlert,
-  Check,
   Trash2,
   Plus,
-  RotateCcw,
-  FileText,
-  Scale,
   Search,
   MessageSquare,
   ChevronLeft,
@@ -51,16 +48,6 @@ interface ChatSessionItem {
   created_at: string
   updated_at: string
   message_count: number
-}
-
-interface PendingAction {
-  action: string
-  name?: string
-  namespace?: string
-  deployment?: string
-  replicas?: number
-  manifest?: string
-  [key: string]: unknown
 }
 
 interface OllamaModel {
@@ -1041,64 +1028,13 @@ export default function AIChat() {
                           />
                         )
                       }
-                      const isDestructive = act.action === 'delete_pod' || (act.action === 'scale' && act.replicas === 0)
-                      
-                      let ActionIcon = ShieldAlert;
-                      if (act.action === 'create') ActionIcon = Plus;
-                      else if (act.action === 'delete_pod') ActionIcon = Trash2;
-                      else if (act.action === 'restart') ActionIcon = RotateCcw;
-                      else if (act.action === 'scale') ActionIcon = Scale;
-                      else if (act.action === 'get_logs') ActionIcon = FileText;
-
                       return (
-                        <div key={actIdx} className={`p-3 rounded-lg border text-sm ${
-                          isDestructive 
-                            ? 'bg-red-950/20 border-red-500/30 text-red-200' 
-                            : 'bg-gray-800/40 border-gray-750 text-gray-300'
-                        }`}>
-                          <div className="flex items-start gap-2.5">
-                            <ActionIcon size={16} className={`mt-0.5 ${isDestructive ? 'text-red-400' : 'text-blue-400'}`} />
-                            <div className="flex-1 space-y-1">
-                              <span className="font-bold text-xs uppercase tracking-wider">
-                                {act.action.replace('_', ' ')}
-                              </span>
-                              <div className="text-xs font-mono space-y-0.5 text-gray-400">
-                                {act.namespace && <div><strong>Namespace:</strong> {act.namespace}</div>}
-                                {act.name && <div><strong>Name:</strong> {act.name}</div>}
-                                {act.deployment && <div><strong>Deployment:</strong> {act.deployment}</div>}
-                                {act.replicas !== undefined && <div><strong>Replicas:</strong> {act.replicas}</div>}
-                                {act.manifest && (
-                                  <details className="mt-1 cursor-pointer">
-                                    <summary className="text-2xs text-blue-400 hover:underline">View YAML Manifest</summary>
-                                    <pre className="mt-1.5 p-2 bg-gray-950 rounded text-3xs overflow-x-auto whitespace-pre font-mono text-gray-300 border border-gray-800">
-                                      {act.manifest}
-                                    </pre>
-                                  </details>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex justify-end gap-2 mt-4">
-                            <button
-                              onClick={() => executeAction(i, act, false)}
-                              className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded-lg text-xs font-medium transition"
-                            >
-                              Deny
-                            </button>
-                            <button
-                              onClick={() => executeAction(i, act, true)}
-                              disabled={readOnly && act.action !== 'get_logs'}
-                              className={`px-3 py-1.5 flex items-center gap-1 text-xs font-medium rounded-lg text-white transition disabled:opacity-50 ${
-                                isDestructive 
-                                  ? 'bg-red-650 hover:bg-red-750 shadow-lg shadow-red-900/20' 
-                                  : 'bg-blue-600 hover:bg-blue-700 shadow-lg shadow-blue-900/20'
-                              }`}
-                            >
-                              <Check size={12} /> Confirm & Run
-                            </button>
-                          </div>
-                        </div>
+                        <ActionCard
+                          key={`${activeSessionId}:${actIdx}`}
+                          proposal={act}
+                          onDeny={() => executeAction(i, act, false)}
+                          onConfirm={request => executeAction(i, request, true)}
+                        />
                       )
                     })}
                   </div>
