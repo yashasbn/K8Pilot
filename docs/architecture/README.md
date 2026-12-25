@@ -149,9 +149,19 @@ The [Kubernetes client](../../backend/app/core/kubernetes.py) uses the backend
 identity, not a separate identity per browser user. `KUBE_CONFIG_PATH` takes
 precedence over in-cluster credentials and the default kubeconfig. The
 [optional roles](../../README.md#kubernetes-permissions) separate cluster-wide
-reads from workload remediation in selected namespaces. The UI reflects the
-startup policy, not individual RBAC grants: Kubernetes can still deny a
-request, including a server-side dry-run, when a control is enabled.
+reads from workload remediation in selected namespaces.
+
+The [Workloads page](../../frontend/src/pages/Workloads.tsx) also calls
+`GET /api/cluster/workload-access` for rows near the viewport. The
+[cluster route](../../backend/app/api/cluster.py) uses Kubernetes
+`SelfSubjectAccessReview` for `patch` on the named `apps/v1` resource
+(restart) and, for Deployments and StatefulSets, its `scale` subresource.
+It skips reviews in read-only mode. The UI keys decisions by context, kind,
+namespace and name, rechecks visible rows every minute and on manual refresh,
+and disables both controls while checking or if the review fails.
+These are advisory checks, not authorization for future operations. Other
+controls still reflect the startup policy; Kubernetes can deny any request,
+including a server-side dry-run, even when its control is enabled.
 
 ## Manifest editing
 

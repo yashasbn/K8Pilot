@@ -25,9 +25,7 @@ export default function Layout() {
 
   const switchContextMutation = useMutation({
     mutationFn: (ctx: string) => axios.post('/api/cluster/context', { context: ctx }),
-    onSuccess: () => {
-      queryClient.invalidateQueries()
-    },
+    onSettled: () => queryClient.invalidateQueries(),
   })
 
   const navItems = [
@@ -117,8 +115,8 @@ export default function Layout() {
 
       {/* Main content */}
       <main className="flex-1 overflow-auto p-6 bg-gray-950">
-        <ClusterReadOnlyContext.Provider value={readOnly}>
-          <Outlet />
+        <ClusterReadOnlyContext.Provider value={readOnly || switchContextMutation.isPending}>
+          <Outlet context={contextData?.active_context ?? null} />
         </ClusterReadOnlyContext.Provider>
       </main>
     </div>

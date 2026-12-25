@@ -77,6 +77,7 @@ main
      - Live interactive replica steppers (`[-]` / `[+]` with instant API scaling via `/api/actions/scale`).
      - Real-time rollout status indicators (Ready/Target counters, available, updated, misscheduled).
      - 1-click Rollout Restart triggers with animated progress states (`/api/actions/restart`).
+     - Scale and restart controls check Kubernetes permissions for the selected context and each named workload.
      - Image tags display and namespace filtering.
   2. **Services & Ingress View (`/networking`)**:
      - Comprehensive Service catalog with color-coded type badges (`ClusterIP`, `NodePort`, `LoadBalancer`, `ExternalName`).
