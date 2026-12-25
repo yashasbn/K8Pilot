@@ -145,6 +145,14 @@ records `read_only_denied` with the route template, not the request body.
 controls until it receives an explicit `false`; API enforcement does not
 depend on the UI. The setting does not change Kubernetes permissions.
 
+The [Kubernetes client](../../backend/app/core/kubernetes.py) uses the backend
+identity, not a separate identity per browser user. `KUBE_CONFIG_PATH` takes
+precedence over in-cluster credentials and the default kubeconfig. The
+[optional roles](../../README.md#kubernetes-permissions) separate cluster-wide
+reads from workload remediation in selected namespaces. The UI reflects the
+startup policy, not individual RBAC grants: Kubernetes can still deny a
+request, including a server-side dry-run, when a control is enabled.
+
 ## Manifest editing
 
 The [manifest editor](../../frontend/src/components/ManifestModal.tsx) uses
