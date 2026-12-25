@@ -12,6 +12,10 @@ vi.mock('axios', async (importOriginal) => {
 
 const mockedAxios = vi.mocked(axios, true)
 const manifest = 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  uid: original\n  resourceVersion: "42"\n'
+const preview = {
+  resource: 'Deployment/web', namespace: 'shop', truncated: false,
+  changes: [{ path: '/spec/replicas', before: '2', after: '4' }],
+}
 const conflict = {
   response: {
     status: 409,
@@ -39,7 +43,7 @@ describe('ManifestModal', () => {
   })
 
   it('sends a dry-run for the edited manifest and shows the server result', async () => {
-    mockedAxios.post.mockResolvedValue({ data: { message: 'Dry-run succeeded' } })
+    mockedAxios.post.mockResolvedValue({ data: { message: 'Dry-run succeeded', preview } })
     const user = userEvent.setup()
     renderModal()
 
@@ -51,7 +55,34 @@ describe('ManifestModal', () => {
       manifest,
       namespace: 'shop',
       dry_run: true,
+      include_diff: true,
     })
+    expect(screen.getByText('/spec/replicas')).toBeInTheDocument()
+    expect(screen.getByRole('cell', { name: '2' })).toBeInTheDocument()
+    expect(screen.getByRole('cell', { name: '4' })).toBeInTheDocument()
+    await user.type(screen.getByRole('textbox'), '# edited')
+    expect(screen.queryByText('/spec/replicas')).not.toBeInTheDocument()
+  })
+
+  it('previews an override without applying it and keeps the separate confirmation', async () => {
+    mockedAxios.post.mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce({ data: { message: 'Dry-run succeeded', preview } })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const user = userEvent.setup()
+    renderModal()
+    await user.click(await screen.findByRole('button', { name: /edit yaml/i }))
+    await user.click(screen.getByRole('button', { name: 'Dry-Run' }))
+    await user.click(await screen.findByRole('button', { name: 'Preview override' }))
+    expect(await screen.findByText('/spec/replicas')).toBeInTheDocument()
+    expect(screen.getByText('Original conflict without override:')).toBeInTheDocument()
+    expect(screen.getByText(conflict.response.data.detail)).toBeInTheDocument()
+    expect(mockedAxios.post).toHaveBeenLastCalledWith('/api/actions/apply-yaml', {
+      manifest, namespace: 'shop', dry_run: true, include_diff: true, force_conflicts: true,
+    })
+    expect(confirm).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Force Apply' }))
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('gitops'))
+    expect(mockedAxios.post).toHaveBeenCalledTimes(2)
   })
 
   it('surfaces the API error detail when apply validation fails', async () => {

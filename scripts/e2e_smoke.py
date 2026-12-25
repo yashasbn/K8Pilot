@@ -106,6 +106,35 @@ def check_field_ownership(core: client.CoreV1Api, api: httpx.Client) -> None:
         fail(f"explicit ownership override failed: {retry.status_code} {retry.text}")
 
 
+def check_manifest_preview(core: client.CoreV1Api, api: httpx.Client) -> None:
+    step("a forced dry-run previews a Service port change without modifying the live object")
+    name = "e2e-preview"
+    service = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": name},
+        "spec": {"ports": [{"port": 80, "targetPort": 8080}]},
+    }
+    live = core.create_namespaced_service(NAMESPACE, service, field_manager="k8pilot-smoke")
+    service["metadata"].update(uid=live.metadata.uid, resourceVersion=live.metadata.resource_version)
+    service["spec"]["ports"][0]["targetPort"] = 9090
+    result = api.post(
+        "/api/actions/apply-yaml",
+        json={
+            "manifest": json.dumps(service),
+            "namespace": NAMESPACE,
+            "dry_run": True,
+            "include_diff": True,
+            "force_conflicts": True,
+        },
+    )
+    change = {"path": "/spec/ports/0/targetPort", "before": "8080", "after": "9090"}
+    if result.status_code != 200 or change not in result.json().get("preview", {}).get("changes", []):
+        fail(f"expected the target port change: {result.status_code} {result.text}")
+    if core.read_namespaced_service(name, NAMESPACE).metadata.resource_version != live.metadata.resource_version:
+        fail("preview changed the live Service")
+
+
 def run_checks(core: client.CoreV1Api, apps: client.AppsV1Api, anon: httpx.Client, api: httpx.Client) -> None:
     step("waiting for backend health")
     wait_for_health(anon)
@@ -156,6 +185,7 @@ def run_checks(core: client.CoreV1Api, apps: client.AppsV1Api, anon: httpx.Clien
         fail(f"invalid YAML returned {bad.status_code}")
 
     check_field_ownership(core, api)
+    check_manifest_preview(core, api)
 
 
 def main() -> None:

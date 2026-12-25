@@ -11,10 +11,58 @@ interface ManifestModalProps {
   namespace: string
 }
 
+interface ManifestPreview {
+  resource: string
+  namespace: string
+  changes: { path: string; before: string | null; after: string | null }[]
+  truncated: boolean
+}
+
+interface ApplyRequest {
+  manifest: string
+  dryRun: boolean
+  overrideConflict?: string
+}
+
 interface ApplyFeedback {
   type: 'success' | 'error'
   text: string
-  conflictManifest?: string
+  manifest: string
+  conflict?: string
+  preview?: ManifestPreview
+}
+
+function ChangePreview({ preview }: { preview: ManifestPreview }) {
+  return (
+    <section aria-label="Manifest changes" className="mt-2 text-gray-200">
+      <p className="font-semibold">{preview.resource} in {preview.namespace} · No changes applied</p>
+      {preview.changes.length === 0 ? (
+        <p className="mt-1">No configuration changes detected.</p>
+      ) : (
+        <>
+          <table className="mt-2 w-full table-fixed text-left">
+            <thead className="bg-gray-900 text-gray-300">
+              <tr>
+                <th className="p-2 w-1/2">Changed field</th>
+                <th className="p-2">Live</th>
+                <th className="p-2">Proposed</th>
+              </tr>
+            </thead>
+            <tbody className="font-mono break-all divide-y divide-gray-800">
+              {preview.changes.map(({ path, before, after }) => (
+                <tr key={path}>
+                  <th className="p-2 font-normal">{path}</th>
+                  <td className="p-2 text-rose-300 bg-rose-500/5">{before ?? 'Not set'}</td>
+                  <td className="p-2 text-emerald-300 bg-emerald-500/5">{after ?? 'Removed'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {preview.truncated && <p className="mt-1 text-amber-300">Showing only the first {preview.changes.length} changes.</p>}
+        </>
+      )}
+    </section>
+  )
 }
 
 export default function ManifestModal({
@@ -46,23 +94,32 @@ export default function ManifestModal({
   }, [data?.yaml, isOpen])
 
   const applyMutation = useMutation({
-    mutationFn: ({ manifest, dryRun, force }: { manifest: string; dryRun: boolean; force?: boolean }) =>
-      axios.post('/api/actions/apply-yaml', {
+    mutationFn: ({ manifest, dryRun, overrideConflict }: ApplyRequest) =>
+      axios.post<{ message: string; preview?: ManifestPreview }>('/api/actions/apply-yaml', {
         manifest,
         namespace: namespace || 'default',
         dry_run: dryRun,
-        ...(force && { force_conflicts: true }),
+        ...(dryRun && { include_diff: true }),
+        ...(overrideConflict !== undefined && { force_conflicts: true }),
       }),
     onMutate: () => setApplyFeedback(null),
-    onSuccess: (res) => {
-      setApplyFeedback({ type: 'success', text: res.data?.message || 'Success' })
+    onSuccess: ({ data }, { manifest, dryRun, overrideConflict }) => {
+      setApplyFeedback({
+        type: 'success',
+        text: data.message,
+        manifest,
+        preview: data.preview,
+        conflict: dryRun ? overrideConflict : undefined,
+      })
     },
     onError: (err: AxiosError<{ detail?: string; can_force_conflicts?: boolean }>, { manifest }) => {
       const response = err.response
+      const text = response?.data?.detail || err.message || 'Failed to apply YAML'
       setApplyFeedback({
         type: 'error',
-        text: response?.data?.detail || err.message || 'Failed to apply YAML',
-        conflictManifest: response?.status === 409 && response.data?.can_force_conflicts === true ? manifest : undefined,
+        text,
+        manifest,
+        conflict: response?.status === 409 && response.data?.can_force_conflicts === true ? text : undefined,
       })
     },
   })
@@ -119,7 +176,7 @@ export default function ManifestModal({
                 setEditMode(!editMode)
                 setApplyFeedback(null)
               }}
-              disabled={isLoading || !data?.yaml}
+              disabled={isLoading || !data?.yaml || applyMutation.isPending}
               className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition disabled:opacity-50 ${
                 editMode
                   ? 'bg-blue-600/20 text-blue-300 border-blue-500/40'
@@ -197,22 +254,37 @@ export default function ManifestModal({
         </div>
 
         {/* Feedback Banner */}
-        {applyFeedback && (
+        {applyFeedback?.manifest === editedYaml && (
           <div
-            className={`px-6 py-2 text-xs border-t max-h-48 overflow-auto ${
+            className={`px-6 py-2 text-xs border-t max-h-[36vh] overflow-auto shrink-0 ${
               applyFeedback.type === 'success'
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                 : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
             }`}
           >
             <p className="whitespace-pre-wrap break-words">{applyFeedback.text}</p>
-            {editMode && applyFeedback.conflictManifest === editedYaml && (
-              <div className="mt-2 flex items-center justify-between gap-3">
+            {applyFeedback.preview && <ChangePreview preview={applyFeedback.preview} />}
+            {editMode && applyFeedback.conflict && (
+              <div className="mt-2 flex flex-wrap items-center gap-3 text-rose-300">
+                {applyFeedback.type === 'success' && (
+                  <p className="w-full whitespace-pre-wrap break-words">
+                    <strong>Original conflict without override:</strong> {applyFeedback.conflict}
+                  </p>
+                )}
                 <p>Force Apply overwrites the conflicting fields and transfers ownership to K8Pilot.</p>
+                {applyFeedback.type === 'error' && (
+                  <button
+                    onClick={() => applyMutation.mutate({ manifest: editedYaml, dryRun: true, overrideConflict: applyFeedback.conflict })}
+                    disabled={applyMutation.isPending}
+                    className="px-3 py-1.5 rounded-lg border border-amber-500/50 text-amber-300 hover:bg-amber-600/20 font-medium"
+                  >
+                    Preview override
+                  </button>
+                )}
                 <button
                   onClick={() => {
-                    if (confirm(`Overwrite the conflicting fields and take ownership for K8Pilot?\n\n${applyFeedback.text}`)) {
-                      applyMutation.mutate({ manifest: editedYaml, dryRun: false, force: true })
+                    if (confirm(`Overwrite the conflicting fields and take ownership for K8Pilot?\n\n${applyFeedback.conflict}`)) {
+                      applyMutation.mutate({ manifest: editedYaml, dryRun: false, overrideConflict: applyFeedback.conflict })
                     }
                   }}
                   disabled={applyMutation.isPending}
@@ -227,7 +299,9 @@ export default function ManifestModal({
 
         {/* Footer */}
         <div className="px-6 py-3 border-t border-gray-800 bg-gray-900/80 flex items-center justify-between text-xs text-gray-400">
-          <span>{editMode ? 'Live YAML Editor (Dry-Run & Apply)' : 'Kubernetes API manifest export'}</span>
+          <span>{applyMutation.isPending
+            ? (applyMutation.variables.dryRun ? 'Checking changes...' : 'Applying changes...')
+            : (editMode ? 'Dry-Run previews changes without applying them.' : 'Kubernetes API manifest export')}</span>
           <div className="flex items-center gap-2">
             {editMode && (
               <>

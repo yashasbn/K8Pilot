@@ -10,6 +10,7 @@ from kubernetes.utils import FailToCreateError
 from pydantic import SecretStr
 
 from app.api.actions import _apply_docs, _ManifestApplyError
+from app.core.manifest_diff import manifest_diff
 from app.main import app
 
 CONFIGMAP = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "probe"}}
@@ -22,6 +23,12 @@ metadata:
 data:
   color: green
 """
+SERVICE = {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {"name": "web", "namespace": "shop", "uid": "original", "resourceVersion": "42"},
+    "spec": {"ports": [{"port": 80, "targetPort": 8080}]},
+}
 
 
 def _api_client():
@@ -29,10 +36,29 @@ def _api_client():
 
 
 class ApplyDocsTests(unittest.TestCase):
+    def test_preview_shows_added_and_removed_fields_without_echoing_environment_values(self):
+        workload = {"kind": "Deployment", "metadata": {"name": "web", "namespace": "shop"}}
+        container = {"image": "web:v2", "env": [{"name": "SETTING", "value": "not-for-preview"}]}
+        live = {**workload, "spec": {"replicas": 2}}
+        proposed = {**workload, "spec": {"template": {"spec": {"containers": [container]}}}}
+        changes = manifest_diff(live, proposed)["changes"]
+        self.assertIn({"path": "/spec/replicas", "before": "2", "after": None}, changes)
+        self.assertIn({"path": "/spec/template/spec/containers/0/image", "before": None, "after": "web:v2"}, changes)
+        self.assertNotIn("not-for-preview", json.dumps(changes))
+
+    def test_preview_ignores_bookkeeping_and_flags_only_incomplete_results(self):
+        live = {**SERVICE, "metadata": {**SERVICE["metadata"], "managedFields": [{"manager": "sync"}]}}
+        self.assertEqual(manifest_diff(live, SERVICE)["changes"], [])
+        for count in (100, 101):
+            labels = {f"key-{i}": "test" for i in range(count)}
+            preview = manifest_diff(live, {**SERVICE, "metadata": {**SERVICE["metadata"], "labels": labels}})
+            self.assertEqual(len(preview["changes"]), 100)
+            self.assertEqual(preview["truncated"], count > 100)
+
     def test_create_only_leaves_existing_objects_unchanged(self):
         conflict = FailToCreateError([ApiException(status=409, reason="Conflict")])
         with patch("app.api.actions.utils.create_from_dict", side_effect=conflict):
-            results = _apply_docs(Mock(), [CONFIGMAP], "default", dry_run=False, create_only=True)
+            results, _ = _apply_docs(Mock(), [CONFIGMAP], "default", dry_run=False, create_only=True)
 
         self.assertEqual(results, ["ConfigMap/probe (already exists, unchanged)"])
 
@@ -42,7 +68,7 @@ class ApplyDocsTests(unittest.TestCase):
         obj = {**CONFIGMAP, "metadata": {"name": "probe", "managedFields": []}, "status": {}}
 
         with patch("app.api.actions.DynamicClient", return_value=dyn):
-            results = _apply_docs(Mock(), [obj], "team-a", dry_run=True)
+            results, _ = _apply_docs(Mock(), [obj], "team-a", dry_run=True)
 
         body = dyn.server_side_apply.call_args.kwargs["body"]
         self.assertNotIn("status", body)
@@ -79,6 +105,90 @@ class ActionEndpointTests(unittest.IsolatedAsyncioTestCase):
                 response = await http_client.post("/api/actions/apply-yaml", json={"manifest": "just text"})
 
         self.assertEqual(response.status_code, 400)
+
+    async def test_dry_run_compares_live_and_server_results_without_returning_whole_objects(self):
+        live = {
+            **SERVICE,
+            "metadata": {**SERVICE["metadata"], "annotations": {"example.io/key": "private-old"}, "generation": 1},
+            "status": {"loadBalancer": {}},
+        }
+        proposed = {
+            **SERVICE,
+            "metadata": {**SERVICE["metadata"], "annotations": {"example.io/key": "private-new"}, "generation": 2},
+            "spec": {"ports": [{"port": 80, "targetPort": 9090}]},
+        }
+        with (
+            patch("app.api.actions.get_k8s_client"),
+            patch("app.api.actions.DynamicClient") as dynamic,
+            patch("app.api.actions.record_audit_log") as audit,
+        ):
+            dyn = dynamic.return_value
+            dyn.get.return_value.to_dict.return_value = live
+            dyn.server_side_apply.return_value.to_dict.return_value = proposed
+            async with _api_client() as api:
+                response = await api.post(
+                    "/api/actions/apply-yaml",
+                    json={"manifest": json.dumps(SERVICE), "dry_run": True, "include_diff": True},
+                )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(dyn.server_side_apply.call_args.kwargs["dry_run"], "All")
+            self.assertEqual(dyn.get.call_args.kwargs["namespace"], "shop")
+            self.assertEqual(dyn.get.call_args.kwargs["name"], "web")
+            self.assertNotIn("private-", response.text)
+            self.assertEqual(
+                response.json()["preview"],
+                {
+                    "resource": "Service/web",
+                    "namespace": "shop",
+                    "truncated": False,
+                    "changes": [
+                        {"path": "/metadata/annotations/example.io~1key", "before": "Hidden", "after": "Hidden"},
+                        {"path": "/spec/ports/0/targetPort", "before": "8080", "after": "9090"},
+                    ],
+                },
+            )
+            audit.assert_not_awaited()
+
+    async def test_diff_rejects_live_apply_and_a_changed_resource_version(self):
+        with patch("app.api.actions.get_k8s_client"), patch("app.api.actions.DynamicClient") as dynamic:
+            dyn = dynamic.return_value
+            dyn.server_side_apply.return_value.to_dict.return_value = SERVICE
+            request = {"manifest": json.dumps(SERVICE), "include_diff": True}
+            async with _api_client() as api:
+                rejected = await api.post("/api/actions/apply-yaml", json=request)
+                self.assertEqual(rejected.status_code, 400)
+                invalid_kind = json.dumps({**SERVICE, "kind": ["Service"]})
+                invalid = await api.post(
+                    "/api/actions/apply-yaml", json={**request, "manifest": invalid_kind, "dry_run": True}
+                )
+                self.assertEqual(invalid.status_code, 400)
+                dyn.server_side_apply.assert_not_called()
+                for changed in ({"resourceVersion": "43"}, {"uid": "replacement"}):
+                    dyn.get.return_value.to_dict.return_value = {
+                        **SERVICE,
+                        "metadata": {**SERVICE["metadata"], **changed},
+                    }
+                    result = await api.post("/api/actions/apply-yaml", json={**request, "dry_run": True})
+                    self.assertEqual(result.status_code, 409)
+                    self.assertNotIn("preview", result.json())
+                    self.assertNotIn("can_force_conflicts", result.json())
+
+    async def test_unsupported_or_unrequested_previews_only_validate_without_reading_objects(self):
+        with patch("app.api.actions.get_k8s_client"), patch("app.api.actions.DynamicClient") as dynamic:
+            async with _api_client() as api:
+                for manifest, include_diff in (
+                    (json.dumps(SERVICE), False),
+                    (LIVE_MANIFEST.replace("ConfigMap", "Secret"), True),
+                    (json.dumps({**SERVICE, "metadata": {"name": "new"}}), True),
+                    (json.dumps(SERVICE) + "\n---\n" + LIVE_MANIFEST, True),
+                ):
+                    response = await api.post(
+                        "/api/actions/apply-yaml",
+                        json={"manifest": manifest, "dry_run": True, "include_diff": include_diff},
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertNotIn("preview", response.json())
+            dynamic.return_value.get.assert_not_called()
 
     async def test_manifest_apply_respects_ownership_until_explicit_override(self):
         conflict = ApiException(status=409, reason="Conflict")

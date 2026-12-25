@@ -37,7 +37,7 @@ With the stack running (`make dev`) and your kubeconfig pointing at the same clu
 K8PILOT_API_TOKEN=<token> KUBE_CONTEXT=K8Pilot backend/.venv/bin/python scripts/e2e_smoke.py
 ```
 
-It deploys broken workloads into a temporary `k8pilot-e2e` namespace, checks detection and manifest validation, verifies that a ConfigMap ownership conflict requires an explicit override, and deletes the namespace afterwards.
+It deploys broken workloads into a temporary `k8pilot-e2e` namespace, checks detection and manifest validation, verifies that a ConfigMap ownership conflict requires an explicit override, and previews a Service port change without modifying it. It deletes the namespace afterwards.
 
 ### SRE evaluation scenarios
 

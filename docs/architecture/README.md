@@ -138,7 +138,23 @@ HTTP 409 with a `FieldManagerConflict` cause on one versioned object, the API
 returns the Kubernetes message in `detail` and `can_force_conflicts: true`.
 An ordinary version conflict does not enable the override.
 
-The editor clears the offer on edit. Confirming **Force Apply** sends
+The editor requests `include_diff: true` only with `dry_run: true`. For a
+single versioned Deployment, StatefulSet, DaemonSet, Service or Ingress, the
+API compares the server-side dry-run response with a live GET from the same
+client. Both must match the submitted name, namespace, UID and resource
+version or the preview fails. Other manifests still receive validation
+without a comparison. Requests without `include_diff` need no additional GET.
+
+The [field comparison](../../backend/app/core/manifest_diff.py) uses JSON
+Pointer paths and compares arrays by position. It omits status and generated
+metadata, including field ownership. It displays numbers, booleans, container
+images and selected Service settings; other values are hidden. Missing fields
+are distinct from hidden values. Results flag truncation after 100 changes.
+The preview is a snapshot, not a guarantee of the final state.
+
+**Preview override** retries a conflict with both `force_conflicts: true`
+and `dry_run: true`. The editor clears previews and override offers on
+edit. Confirming **Force Apply** sends
 `force_conflicts: true` for a live apply, not another dry-run. API clients
 can explicitly set this boolean without the UI. An override requires a
 single object with a UID and nonzero resource version, which Kubernetes
