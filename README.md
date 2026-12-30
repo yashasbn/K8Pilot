@@ -100,6 +100,8 @@ On **Pods**, opening a pod checks **Delete Pod** and **Terminal** separately. Th
 
 In **AI Assistant**, proposals to scale or restart a Deployment or delete a pod use the same checks before **Confirm & Run** becomes available. Saved chats are checked against the **current** context, not the one where the conversation started. Check the displayed target before confirming. An omitted namespace means `default`. Use **Refresh access** after a binding changes. **Deny** remains available even if the check fails.
 
+**Pod deletion is tied to the original cluster and pod UID, not just the name.** If a StatefulSet replaces `web-0`, an old drawer or chat cannot delete the replacement. Reopen the pod to inspect it. For AI deletion, request a new proposal naming the pod and namespace if the original pod was not in the assistant's inventory or the chat predates identity checks. Deleting a standalone pod can be permanent.
+
 Read-only mode takes precedence. These permission checks do not cover manifests, namespace deletion or incident remediation. Kubernetes still authorizes each request when it runs.
 
 Run the backend in `k8pilot-system` with `serviceAccountName: k8pilot` and its projected service account token, or set `KUBE_CONFIG_PATH` before starting the backend directly to a private, single-context kubeconfig using the restricted identity. Use short-lived credentials; never commit them. The Minikube launchers export their own context and **do not switch identities** when you install these roles.

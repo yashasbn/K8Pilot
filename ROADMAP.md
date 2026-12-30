@@ -57,7 +57,7 @@ main
      - Clickable pod rows opening a slide-out drawer with dark blurred backdrop overlay.
      - Live container logs viewer (tail selector: 50, 100, 250 lines, auto-refresh, copy to clipboard).
      - Pod-specific events tab and detailed container statuses.
-     - *Delete Pod* with a confirmation warning and *Diagnose with AI* with structured SRE diagnostic context.
+     - *Delete Pod* with a permanent-deletion warning and cluster/UID checks against the inspected pod; *Diagnose with AI* with structured SRE diagnostic context.
      - Separate Kubernetes permission checks for *Delete Pod* and *Terminal* on the selected pod.
   5. **SRE Diagnostic Intelligence & Safety**:
      - Intelligent prompt routing: separates technical SRE diagnostic requests from mutating actions.
@@ -107,6 +107,7 @@ main
   2. **Persistent AI Chat Sessions (`/ai`)**:
      - Conversation history preserved across browser refreshes and sessions.
      - Live permission checks for Deployment scale, restart and pod deletion proposals in new and restored chats.
+     - Pod deletion requires a live match to the cluster and pod UID observed before model inference.
      - Collapsible History sidebar with list of previous sessions, message counts, and timestamps.
      - 1-click "+ New" conversation creation.
      - Multi-turn conversation context injection into LLM prompts.

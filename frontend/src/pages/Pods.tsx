@@ -20,6 +20,22 @@ import {
   ChevronRight,
 } from 'lucide-react'
 
+interface Pod {
+  name: string
+  namespace: string
+  uid: string | null
+  cluster_id: string
+  terminating: boolean
+  phase: string
+  status_reason: string
+  node_name: string
+  pod_ip: string
+  start_time: string
+  restarts: number
+  containers: string[]
+  container_details: { name: string; ready: boolean; image: string; state: string; reason: string }[]
+}
+
 export default function Pods() {
   const context = useOutletContext<string | null>()
   return <PodList key={context} context={context} />
@@ -28,7 +44,7 @@ export default function Pods() {
 function PodList({ context }: { context: string | null }) {
   const [namespace, setNamespace] = useState('_all')
   const [podSearch, setPodSearch] = useState('')
-  const [selectedPod, setSelectedPod] = useState<any | null>(null)
+  const [selectedPod, setSelectedPod] = useState<Pod | null>(null)
   const navigate = useNavigate()
 
   const { data: namespaces } = useQuery({
@@ -38,7 +54,7 @@ function PodList({ context }: { context: string | null }) {
 
   const { data: podsData, isLoading: podsLoading, refetch: refetchPods } = useQuery({
     queryKey: ['pods', context, namespace],
-    queryFn: () => axios.get(`/api/cluster/pods?namespace=${namespace}`).then(r => r.data),
+    queryFn: () => axios.get<{ pods: Pod[] }>(`/api/cluster/pods?namespace=${namespace}`).then(r => r.data),
     refetchInterval: 10000,
   })
 
@@ -50,7 +66,7 @@ function PodList({ context }: { context: string | null }) {
 
   const podMetrics = metricsData?.pods || {}
 
-  const filteredPods = (podsData?.pods || []).filter((pod: any) => {
+  const filteredPods = (podsData?.pods || []).filter(pod => {
     return pod.name.toLowerCase().includes(podSearch.toLowerCase())
   })
 
@@ -124,10 +140,10 @@ function PodList({ context }: { context: string | null }) {
                   </td>
                 </tr>
               ) : (
-                filteredPods.map((pod: any) => {
+                filteredPods.map(pod => {
                   const metricKey = `${pod.namespace}/${pod.name}`
                   const metric = podMetrics[metricKey]
-                  const isSelected = selectedPod?.name === pod.name && selectedPod?.namespace === pod.namespace
+                  const isSelected = selectedPod && selectedPod.uid === pod.uid && selectedPod.cluster_id === pod.cluster_id
 
                   return (
                     <tr
@@ -210,11 +226,12 @@ function PodList({ context }: { context: string | null }) {
             onClick={() => setSelectedPod(null)}
           />
           <PodDrawer
-            key={`${selectedPod.namespace}/${selectedPod.name}`}
+            key={`${selectedPod.namespace}/${selectedPod.name}/${selectedPod.uid}`}
             pod={selectedPod}
+            current={podsData?.pods.find(p => p.namespace === selectedPod.namespace && p.name === selectedPod.name)}
             metric={podMetrics[`${selectedPod.namespace}/${selectedPod.name}`]}
             onClose={() => setSelectedPod(null)}
-            onDeleteSuccess={() => refetchPods()}
+            onRefresh={() => refetchPods()}
             onDiagnose={prompt => {
               navigate('/ai', { state: { initialPrompt: prompt } })
             }}
@@ -253,21 +270,28 @@ function PhaseBadge({ phase, reason }: { phase: string; reason?: string }) {
 
 function PodDrawer({
   pod,
+  current,
   metric,
   onClose,
-  onDeleteSuccess,
+  onRefresh,
   onDiagnose,
 }: {
-  pod: any
+  pod: Pod
+  current?: Pod
   metric?: any
   onClose: () => void
-  onDeleteSuccess: () => void
+  onRefresh: () => void
   onDiagnose: (prompt: string) => void
 }) {
   const access = useResourceAccess({ kind: 'Pod', namespace: pod.namespace, name: pod.name })
-  const { context, readOnly, verified, delete: canDelete, exec: canExec } = access
+  const { context, readOnly, verified } = access
+  const stale = !pod.uid || !pod.cluster_id || current?.uid !== pod.uid || current.cluster_id !== pod.cluster_id
+  const canDelete = access.delete && !stale && !pod.terminating && !current?.terminating
+  const canExec = access.exec && !stale
   let accessNote = ''
   if (readOnly) accessNote = 'Pod deletion and terminal disabled'
+  else if (stale) accessNote = 'Pod identity changed or unavailable. Reopen the pod to inspect it.'
+  else if (current?.terminating) accessNote = 'Pod deletion is already in progress'
   else if (access.isFetching) accessNote = 'Checking access...'
   else if (!verified) accessNote = 'Access check failed'
   else if (!canDelete && !canExec) accessNote = 'Deletion and terminal not allowed'
@@ -344,15 +368,21 @@ function PodDrawer({
 
   const deletePod = async () => {
     if (!canDelete || deleting) return
-    if (!confirm(`Delete pod '${pod.name}' in namespace '${pod.namespace}'?\n\nDeletion may be permanent. Kubernetes may not create a replacement.`)) return
+    if (!confirm(`Delete pod '${pod.name}' in namespace '${pod.namespace}'?\nUID: ${pod.uid}\n\nDeletion may be permanent. Kubernetes may not create a replacement.`)) return
     setDeleting(true)
     try {
-      await axios.post('/api/actions/delete-pod', { name: pod.name, namespace: pod.namespace })
-      onDeleteSuccess()
+      await axios.post('/api/actions/delete-pod', {
+        name: pod.name, namespace: pod.namespace, pod_uid: pod.uid, cluster_id: pod.cluster_id,
+      })
+      onRefresh()
       onClose()
     } catch (err: any) {
       if (err.response?.status === 403) void access.refetch()
       alert(`Failed to delete pod: ${err?.response?.data?.detail || err.message}`)
+      if (err.response?.status === 404 || err.response?.status === 409) {
+        onRefresh()
+        onClose()
+      }
     } finally {
       setDeleting(false)
     }
@@ -574,7 +604,7 @@ Provide a structured technical diagnosis:
 
             <div className="space-y-2">
               <h4 className="font-semibold text-gray-200">Containers ({pod.containers.length})</h4>
-              {pod.container_details?.map((cd: any, idx: number) => (
+              {pod.container_details?.map((cd, idx) => (
                 <div key={idx} className="bg-gray-800/40 border border-gray-800 rounded-lg p-3 space-y-1">
                   <div className="flex items-center justify-between">
                     <span className="font-mono font-semibold text-gray-200">{cd.name}</span>

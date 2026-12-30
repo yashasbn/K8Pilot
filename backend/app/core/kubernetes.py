@@ -1,15 +1,20 @@
 import hashlib
 import logging
 from pathlib import Path
+from typing import Annotated
 
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
+from pydantic import StringConstraints
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
+_DNS_LABEL = r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?"
+NamespaceName = Annotated[str, StringConstraints(max_length=63, pattern=rf"^{_DNS_LABEL}$")]
+ResourceName = Annotated[str, StringConstraints(max_length=253, pattern=rf"^{_DNS_LABEL}(?:\.{_DNS_LABEL})*$")]
 
 _k8s_configured = False
 _k8s_available = False
