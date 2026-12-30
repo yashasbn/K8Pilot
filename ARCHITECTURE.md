@@ -174,10 +174,15 @@ sequenceDiagram
 
     opt Remediation Action Proposed (e.g. Delete Pod / Scale Deployment)
         Chat->>Dev: Displays "Cluster Authorization Required" card
-        Dev->>Chat: Reviews diff & clicks "Confirm & Run"
+        opt Pod deletion
+            Chat->>BE: POST /api/actions/pod-deletion-preview
+            BE->>K8s: Read named pod
+            BE-->>Chat: Live UID and cluster must match the pre-inference observation
+        end
+        Dev->>Chat: Reviews target and clicks "Confirm & Run"
         Chat->>BE: POST /api/ai/execute-action { action: "restart", ... }
         activate BE
-        BE->>K8s: Patch deployment rollout / delete pod
+        BE->>K8s: Patch deployment rollout / delete pod with UID precondition
         K8s-->>BE: Action executed successfully
         BE-->>Chat: { status: "success", message: "Deployment restarting..." }
         deactivate BE

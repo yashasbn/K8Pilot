@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Annotated, Literal
+from typing import Literal
 
 import yaml
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -9,6 +9,9 @@ from kubernetes.config.config_exception import ConfigException
 
 from app.core.config import settings
 from app.core.kubernetes import (
+    NamespaceName,
+    ResourceName,
+    cluster_identity,
     get_apps_client,
     get_custom_objects_client,
     get_k8s_client,
@@ -19,9 +22,6 @@ from app.core.kubernetes import (
 )
 
 router = APIRouter(prefix="/cluster", tags=["cluster"])
-_DNS_LABEL = r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?"
-_Namespace = Annotated[str, Query(max_length=63, pattern=rf"^{_DNS_LABEL}$")]
-_ResourceName = Annotated[str, Query(max_length=253, pattern=rf"^{_DNS_LABEL}(?:\.{_DNS_LABEL})*$")]
 
 
 def _parse_cpu(val: str | int | float) -> float:
@@ -326,6 +326,7 @@ def list_pods(namespace: str = "default"):
         else:
             pods = v1.list_namespaced_pod(namespace=namespace)
 
+        cluster_id = cluster_identity(v1)
         result = []
         for pod in pods.items:
             # Determine refined status reason if in waiting/terminated
@@ -365,6 +366,9 @@ def list_pods(namespace: str = "default"):
                 {
                     "name": pod.metadata.name,
                     "namespace": pod.metadata.namespace,
+                    "uid": pod.metadata.uid,
+                    "cluster_id": cluster_id,
+                    "terminating": pod.metadata.deletion_timestamp is not None,
                     "phase": pod.status.phase,
                     "status_reason": status_reason,
                     "node_name": pod.spec.node_name or "",
@@ -451,8 +455,8 @@ def _access_reviewer(group: str, resource: str, namespace: str, name: str) -> Ca
 def workload_access(
     response: Response,
     kind: Literal["Deployment", "StatefulSet", "DaemonSet"],
-    namespace: _Namespace,
-    name: _ResourceName,
+    namespace: NamespaceName,
+    name: ResourceName,
 ) -> dict[str, bool]:
     """Review the backend identity's scale and restart permissions for one named workload."""
     response.headers["Cache-Control"] = "no-store"
@@ -464,7 +468,7 @@ def workload_access(
 
 
 @router.get("/pod-access")
-def pod_access(response: Response, namespace: _Namespace, name: _ResourceName) -> dict[str, bool]:
+def pod_access(response: Response, namespace: NamespaceName, name: ResourceName) -> dict[str, bool]:
     """Review deletion and terminal access for the selected pod."""
     response.headers["Cache-Control"] = "no-store"
     if settings.k8pilot_read_only:

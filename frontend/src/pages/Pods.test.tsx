@@ -13,7 +13,7 @@ const get = vi.mocked(axios.get)
 const post = vi.mocked(axios.post)
 const review = vi.fn<(namespace: string) => Promise<unknown>>()
 const pods = ['shop', 'other'].map(namespace => ({
-  name: 'web', namespace, containers: ['web'], phase: 'Running', restarts: 0,
+  name: 'web', namespace, uid: `${namespace}-first`, cluster_id: 'cluster', containers: ['web'], phase: 'Running', restarts: 0,
 }))
 
 function renderPods(readOnly = false) {
@@ -34,7 +34,7 @@ function renderPods(readOnly = false) {
   const { rerender } = render(page('first'))
   const user = userEvent.setup()
   const open = async (namespace = 'shop') => user.click(await screen.findByRole('row', { name: new RegExp(`web ${namespace} `) }))
-  return { user, open, switchContext: () => rerender(page('second')) }
+  return { client, user, open, switchContext: () => rerender(page('second')) }
 }
 
 const button = (name: string) => screen.getByRole('button', { name })
@@ -73,10 +73,36 @@ describe('Pod drawer permissions', () => {
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Deletion may be permanent'))
     expect(post).toHaveBeenCalledTimes(1)
     await user.click(button('Delete Pod'))
-    expect(post).toHaveBeenCalledWith('/api/actions/delete-pod', { name: 'web', namespace: 'shop' })
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('shop-first'))
+    expect(post).toHaveBeenCalledWith('/api/actions/delete-pod', {
+      name: 'web', namespace: 'shop', pod_uid: 'shop-first', cluster_id: 'cluster',
+    })
     await open('other')
     await waitFor(() => expect(button('Terminal')).toBeEnabled())
     expect(button('Delete Pod')).toBeDisabled()
+  })
+
+  it('does not transfer the open drawer to a replacement during inventory refresh', async () => {
+    const { client, open } = renderPods()
+    await open()
+    await waitFor(() => expect(button('Delete Pod')).toBeEnabled())
+    client.setQueryData(['pods', 'first', '_all'], { pods: [{ ...pods[0], uid: 'replacement' }, pods[1]] })
+    expect(await screen.findByText(/reopen the pod/i)).toBeVisible()
+    expect(button('Delete Pod')).toBeDisabled()
+    expect(post.mock.calls.every(([url]) => url === '/api/actions/logs')).toBe(true)
+  })
+
+  it('requires fresh inspection after a conflict at deletion time', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {})
+    const { user, open } = renderPods()
+    await open()
+    await waitFor(() => expect(button('Delete Pod')).toBeEnabled())
+    post.mockRejectedValueOnce({ response: { status: 409, data: { detail: 'Pod changed' } } })
+    await user.click(button('Delete Pod'))
+    expect(alert).toHaveBeenCalledWith(expect.stringContaining('Pod changed'))
+    expect(screen.queryByText('Delete Pod')).not.toBeInTheDocument()
+    expect(confirm).toHaveBeenCalledOnce()
   })
 
   it.each([true, false])('keeps viewer inspection available (read-only mode: %s)', async readOnly => {

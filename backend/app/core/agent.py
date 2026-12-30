@@ -12,6 +12,7 @@ from kubernetes.client.exceptions import ApiException
 from app.core.config import settings
 from app.core.diagnosis import SelectorComparison, resource_findings, selector_findings, storage_findings
 from app.core.kubernetes import (
+    cluster_identity,
     get_apps_client,
     get_custom_objects_client,
     get_k8s_client,
@@ -508,7 +509,10 @@ async def investigate_target(
 # ── Prompt Assembly ─────────────────────────────────────────────────────────
 
 
-def get_cluster_context(user_query: str) -> str:
+PodIdentities = dict[tuple[str, str], dict[str, str]]
+
+
+def get_cluster_context(user_query: str, observed: PodIdentities | None = None) -> str:
     """Gather current cluster state for AI context, supporting target namespace."""
     user_msg = user_query
     try:
@@ -518,6 +522,7 @@ def get_cluster_context(user_query: str) -> str:
 
         # List pods in target namespace
         pods = v1.list_namespaced_pod(namespace=target_ns)
+        listed = list(pods.items)
         pod_list = []
         for i, pod in enumerate(pods.items, 1):
             restarts = sum(cs.restart_count for cs in (pod.status.container_statuses or []))
@@ -531,9 +536,17 @@ def get_cluster_context(user_query: str) -> str:
                 def_pods = v1.list_namespaced_pod(namespace="default")
                 def_list = [f"  - {p.metadata.name} ({p.status.phase})" for p in def_pods.items]
                 context += "\n\nPods in 'default' namespace:\n" + "\n".join(def_list)
+                listed.extend(def_pods.items)
             except Exception:
                 pass
 
+        # Keep identities from the same reads as the prompt, without sending them to the model.
+        if observed is not None:
+            cluster_id = cluster_identity(v1)
+            for pod in listed:
+                meta = pod.metadata
+                if meta.uid and not meta.deletion_timestamp:
+                    observed[meta.namespace, meta.name] = {"pod_uid": meta.uid, "cluster_id": cluster_id}
         return context
     except Exception as e:
         return f"(Could not fetch cluster state: {e})"

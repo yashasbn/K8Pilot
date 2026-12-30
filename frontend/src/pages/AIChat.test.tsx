@@ -16,6 +16,9 @@ const mockedAxios = vi.mocked(axios, true)
 const review = vi.fn<(url: string, params: unknown) => Promise<unknown>>()
 const proposal = { action: 'delete_namespace', name: 'shop', confirmation: 'shop', namespace_uid: 'fake', cluster_id: 'fake' }
 const preview = { name: 'shop', server: 'cluster.test', uid: 'live', cluster_id: 'reviewed' }
+const pod = { name: 'web-0', namespace: 'shop' }
+const identity = { pod_uid: 'original', cluster_id: 'reviewed' }
+const deletion = { action: 'delete_pod', ...pod, observed_pod: identity }
 
 function renderChat(action: Record<string, unknown> | Record<string, unknown>[] = proposal, readOnly = false, content = 'Proposal') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -167,9 +170,9 @@ describe('AI chat action approval', () => {
   })
 
   it('requires deletion, not exec, and drops a saved pod grant on context switch', async () => {
-    const action = { action: 'delete_pod', name: 'web-0', namespace: 'shop' }
     review.mockResolvedValueOnce({ delete: true, exec: false }).mockResolvedValue({ delete: false, exec: true })
-    const user = renderChat(action)
+    mockedAxios.post.mockResolvedValue({ data: { ...pod, ...identity } })
+    const user = renderChat(deletion)
     const run = await screen.findByRole('button', { name: 'Confirm & Run' })
     await waitFor(() => expect(run).toBeEnabled())
     expect(review).toHaveBeenCalledWith('/api/cluster/pod-access', { name: 'web-0', namespace: 'shop' })
@@ -179,6 +182,40 @@ describe('AI chat action approval', () => {
     expect(await screen.findByText('Pod deletion not allowed')).toBeVisible()
     expect(screen.getByText('second-cluster')).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Deny' }))
+    expect(mockedAxios.post).toHaveBeenCalledTimes(1)
+    expect(mockedAxios.post.mock.calls[0][0]).toBe('/api/actions/pod-deletion-preview')
+  })
+
+  it('only submits the live match for the pod observed by the backend, not saved approval fields', async () => {
+    review.mockResolvedValue({ delete: true, exec: false })
+    mockedAxios.post.mockResolvedValueOnce({ data: { ...pod, ...identity } })
+      .mockResolvedValueOnce({ data: { status: 'success', message: 'Deletion requested' } })
+    const user = renderChat({ ...deletion, pod_uid: 'forged', cluster_id: 'other', allowed: true })
+    const run = await screen.findByRole('button', { name: 'Confirm & Run' })
+    await waitFor(() => expect(run).toBeEnabled())
+    expect(mockedAxios.post.mock.calls[0].slice(0, 2)).toEqual(['/api/actions/pod-deletion-preview', pod])
+    expect(screen.getByText(/original/)).toBeVisible()
+    await user.click(run)
+    expect(mockedAxios.post).toHaveBeenLastCalledWith('/api/ai/execute-action', { action: 'delete_pod', ...pod, ...identity })
+    expect(await screen.findByText(/Deletion requested/)).toBeVisible()
+  })
+
+  it.each([{ pod_uid: 'replacement' }, { cluster_id: 'other' }, { namespace: 'other' }])(
+    'refuses a live mismatch even with deletion permission: %o', async change => {
+      review.mockResolvedValue({ delete: true, exec: false })
+      mockedAxios.post.mockResolvedValue({ data: { ...pod, ...identity, ...change } })
+      renderChat(deletion)
+      expect(await screen.findByText(/pod or cluster changed/i)).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Confirm & Run' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled()
+    },
+  )
+
+  it('does not rebind a legacy name-only proposal even with saved execution fields', async () => {
+    review.mockResolvedValue({ delete: true, exec: false })
+    renderChat({ action: 'delete_pod', ...pod, ...identity })
+    expect(await screen.findByText(/no verified pod identity/i)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Confirm & Run' })).toBeDisabled()
     expect(mockedAxios.post).not.toHaveBeenCalled()
   })
 

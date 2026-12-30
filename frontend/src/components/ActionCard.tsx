@@ -1,3 +1,5 @@
+import { useQuery } from '@tanstack/react-query'
+import axios from 'axios'
 import { Check, FileText, Plus, RefreshCw, RotateCcw, Scale, ShieldAlert, Trash2 } from 'lucide-react'
 import { useNearViewport, useResourceAccess, type AccessTarget } from '../lib/clusterAccess'
 
@@ -15,6 +17,37 @@ interface Remediation {
   target: AccessTarget
   permission: 'delete' | 'scale' | 'restart'
   request: PendingAction
+}
+
+type PodIdentity = { pod_uid: string; cluster_id: string }
+
+function isPodIdentity(value: unknown): value is PodIdentity {
+  return !!value && typeof value === 'object' &&
+    'pod_uid' in value && typeof value.pod_uid === 'string' && !!value.pod_uid.trim() &&
+    'cluster_id' in value && typeof value.cluster_id === 'string' && !!value.cluster_id.trim()
+}
+
+function usePodReview(request: PendingAction, observed: unknown, context: string | null, permitted: boolean) {
+  const { name, namespace } = request
+  const identified = isPodIdentity(observed)
+  const review = useQuery({
+    queryKey: ['pod-deletion-preview', context, namespace, name],
+    queryFn: ({ signal }) => axios.post<PodIdentity & { name: string; namespace: string }>(
+      '/api/actions/pod-deletion-preview', { name, namespace }, { signal },
+    ).then(r => r.data),
+    enabled: permitted && identified,
+    retry: false,
+    gcTime: 0,
+  })
+  if (!identified) return { note: 'No verified pod identity. Inspect the pod in Pods or request a new proposal.' }
+  if (!permitted || review.isPending || review.fetchStatus !== 'idle') return { note: 'Checking pod identity...' }
+  if (review.isError) return { note: 'Could not verify the pod. Refresh access or inspect it in Pods.' }
+  const live = review.data
+  if (live?.namespace !== namespace || live?.name !== name ||
+    live?.pod_uid !== observed.pod_uid || live?.cluster_id !== observed.cluster_id) {
+    return { note: 'Pod or cluster changed. Inspect the current pod before requesting a new proposal.' }
+  }
+  return { identity: { pod_uid: live.pod_uid, cluster_id: live.cluster_id } }
 }
 
 // Build the review and the confirmation from the same fields used by the AI executor.
@@ -46,16 +79,20 @@ export default function ActionCard({ proposal, onDeny, onConfirm }: {
   const access = useResourceAccess(remediation?.target ?? null, visible)
   const request = remediation?.request ?? proposal
   const { action, name, deployment, namespace, replicas, manifest } = request
-  const allowed = remediation ? access[remediation.permission]
+  const permitted = remediation ? access[remediation.permission]
     : action === 'get_logs' || (action === 'create' && !access.readOnly)
+  const deletingPod = action === 'delete_pod'
+  const review = usePodReview(request, proposal.observed_pod, access.context, deletingPod && permitted)
+  const allowed = permitted && (!deletingPod || !!review.identity)
   const destructive = action === 'delete_pod' || (action === 'scale' && replicas === 0)
   let note = ''
   if (!remediation && action !== 'get_logs' && action !== 'create') note = 'Invalid or unsupported action proposal'
   else if (access.enabled) {
     if (access.isFetching) note = 'Checking access...'
     else if (!access.verified) note = 'Access check failed'
-    else if (!allowed) note = action === 'delete_pod' ? 'Pod deletion not allowed'
+    else if (!permitted) note = action === 'delete_pod' ? 'Pod deletion not allowed'
       : action === 'scale' ? 'Scale not allowed' : 'Restart not allowed'
+    else if (deletingPod && review.note) note = review.note
   }
 
   let ActionIcon = ShieldAlert
@@ -79,6 +116,7 @@ export default function ActionCard({ proposal, onDeny, onConfirm }: {
             {remediation && access.context && <div><strong>Context:</strong> {access.context}</div>}
             {typeof namespace === 'string' && <div><strong>Namespace:</strong> {namespace}</div>}
             {typeof name === 'string' && <div><strong>Name:</strong> {name}</div>}
+            {review.identity && <div><strong>Pod UID:</strong> {review.identity.pod_uid}</div>}
             {typeof deployment === 'string' && <div><strong>Deployment:</strong> {deployment}</div>}
             {typeof replicas === 'number' && <div><strong>Replicas:</strong> {replicas}</div>}
             {typeof manifest === 'string' && manifest && (
@@ -108,7 +146,7 @@ export default function ActionCard({ proposal, onDeny, onConfirm }: {
           Deny
         </button>
         <button
-          onClick={() => allowed && onConfirm(request)}
+          onClick={() => allowed && onConfirm(review.identity ? { ...request, ...review.identity } : request)}
           disabled={!allowed}
           className={`px-3 py-1.5 flex items-center gap-1 text-xs font-medium rounded-lg text-white transition disabled:opacity-50 ${
             destructive ? 'bg-red-600 hover:bg-red-700 shadow-lg shadow-red-900/20' : 'bg-blue-600 hover:bg-blue-700 shadow-lg shadow-blue-900/20'

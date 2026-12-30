@@ -11,7 +11,10 @@ from pydantic import SecretStr
 from websocket import WebSocketBadStatusException
 
 from app.api.actions import _apply_docs, _ManifestApplyError
+from app.api.ai import extract_actions_from_response
+from app.core.agent import get_cluster_context
 from app.core.config import settings
+from app.core.kubernetes import cluster_identity
 from app.core.manifest_diff import manifest_diff
 from app.main import app
 
@@ -100,6 +103,109 @@ class ActionEndpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         self.settings.stop()
+
+    async def test_delete_proposals_use_only_the_pods_observed_before_inference(self):
+        core = Mock()
+        core.api_client.configuration = client.Configuration(host="https://cluster.test")
+        pod = client.V1Pod(
+            metadata=client.V1ObjectMeta(name="web-0", namespace="shop", uid="original"),
+            status=client.V1PodStatus(phase="Running"),
+        )
+        core.list_namespaced_pod.side_effect = [client.V1PodList(items=[pod]), client.V1PodList(items=[])]
+        observed = {}
+        with patch("app.core.agent.get_k8s_client", return_value=core):
+            prompt = get_cluster_context("Inspect namespace shop", observed)
+        self.assertNotIn("original", prompt)
+        pod.metadata.uid = "replacement"
+        forged = {"pod_uid": "replacement", "cluster_id": "invented"}
+        action = {"action": "delete_pod", "name": "web-0", **forged, "observed_pod": forged}
+        response = json.dumps({**action, "namespace": "shop"}) + "\n" + json.dumps(action)
+        shop, missing = extract_actions_from_response(response, observed)
+        self.assertEqual(shop["observed_pod"], {"pod_uid": "original", "cluster_id": cluster_identity(core)})
+        self.assertNotIn("observed_pod", missing)
+        for candidate in (shop, missing):
+            self.assertNotIn("pod_uid", candidate)
+            self.assertNotIn("cluster_id", candidate)
+
+    async def test_pod_review_is_read_only_and_rejects_unavailable_or_terminating_targets(self):
+        api = await self.enterAsyncContext(_api_client())
+        target = {"name": "web-0", "namespace": "shop"}
+        with patch("app.api.actions.get_k8s_client") as get_client, patch("app.api.actions.record_audit_log") as audit:
+            core = get_client.return_value
+            core.api_client.configuration = client.Configuration(host="https://cluster.test")
+            read = core.read_namespaced_pod
+            metadata = client.V1ObjectMeta(**target)
+            read.return_value.metadata = metadata
+            path = "/api/actions/pod-deletion-preview"
+            self.assertEqual((await api.post(path, json=target)).status_code, 409)
+            metadata.uid = "original"
+            result = await api.post(path, json=target)
+            self.assertEqual(result.json(), {**target, "pod_uid": "original", "cluster_id": cluster_identity(core)})
+            read.assert_called_with(**target, _request_timeout=(3, 10))
+            metadata.deletion_timestamp = "2026-01-01T00:00:00Z"
+            self.assertEqual((await api.post(path, json=target)).status_code, 409)
+            for code in (403, 404):
+                read.side_effect = ApiException(status=code, reason="Unavailable")
+                self.assertEqual((await api.post(path, json=target)).status_code, code)
+            core.delete_namespaced_pod.assert_not_called()
+            audit.assert_not_awaited()
+
+    async def test_manual_and_ai_deletion_pin_reviewed_cluster_and_uid_through_the_delete(self):
+        api = await self.enterAsyncContext(_api_client())
+        target = {"name": "web-0", "namespace": "shop"}
+        for path, actor in (("/api/actions/delete-pod", "user"), ("/api/ai/execute-action", "ai")):
+            with (
+                self.subTest(path=path),
+                patch("app.api.actions.get_k8s_client") as get_client,
+                patch("app.api.ai.get_k8s_client", get_client),
+                patch("app.api.actions.record_audit_log") as audit,
+                patch("app.api.ai.record_audit_log", audit),
+            ):
+                core = get_client.return_value
+                core.api_client.configuration = client.Configuration(host="https://cluster.test")
+                metadata = client.V1ObjectMeta(**target, uid="first", resource_version="15")
+                core.read_namespaced_pod.return_value.metadata = metadata
+                request = {**target, "action": "delete_pod"} if actor == "ai" else target
+                identity = {"cluster_id": cluster_identity(core), "pod_uid": "first"}
+                for fields in (
+                    {},
+                    {"observed_pod": identity},
+                    {**identity, "observed_pod": {**identity, "pod_uid": "other"}},
+                    {**identity, "deployment": "other"},
+                    {**identity, "pod_uid": " "},
+                    {**identity, "cluster_id": None},
+                ):
+                    rejected = await api.post(path, json={**request, **fields})
+                    self.assertIn(rejected.status_code, (400, 422))
+                get_client.assert_not_called()
+                body = {**request, **identity}
+                core.api_client.configuration.host = "https://other.test"
+                self.assertEqual((await api.post(path, json=body)).status_code, 409)
+                core.read_namespaced_pod.assert_not_called()
+                core.api_client.configuration.host = "https://cluster.test"
+                metadata.uid = "replacement"
+                self.assertEqual((await api.post(path, json=body)).status_code, 409)
+                core.delete_namespaced_pod.assert_not_called()
+                metadata.uid = "first"
+                metadata.resource_version = "22"
+                for code in (409, 403, 404):
+                    core.delete_namespaced_pod.side_effect = ApiException(status=code, reason="Rejected at delete")
+                    self.assertEqual((await api.post(path, json=body)).status_code, code)
+                    self.assertEqual(audit.await_args.kwargs["status"], "failed")
+                    self.assertEqual(audit.await_args.kwargs["resource_name"], "web-0")
+                    self.assertEqual(audit.await_args.kwargs["namespace"], "shop")
+                core.delete_namespaced_pod.side_effect = None
+                result = await api.post(path, json=body)
+                self.assertEqual(result.status_code, 200)
+                self.assertIn("requested", result.json()["message"])
+                self.assertEqual(audit.await_args.kwargs["initiated_by"], actor)
+                self.assertEqual(audit.await_args.kwargs["status"], "success")
+                self.assertEqual(audit.await_args.kwargs["payload"]["pod_uid"], "first")
+                self.assertEqual(core.delete_namespaced_pod.call_count, 4)
+                for call in core.delete_namespaced_pod.call_args_list:
+                    self.assertEqual(call.kwargs["name"], "web-0")
+                    self.assertEqual(call.kwargs["namespace"], "shop")
+                    self.assertEqual(call.kwargs["body"].preconditions, client.V1Preconditions(uid="first"))
 
     async def test_workload_access_reviews_exact_resource_and_scale_subresource(self):
         api = await self.enterAsyncContext(_api_client())

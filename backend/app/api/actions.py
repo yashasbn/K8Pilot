@@ -6,9 +6,9 @@ import json
 from typing import Any
 
 import yaml
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from kubernetes import utils
+from kubernetes import client, utils
 from kubernetes.client.exceptions import ApiException
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
@@ -18,15 +18,27 @@ from pydantic import BaseModel, Field
 from websocket import WebSocketBadStatusException
 
 from app.core.audit import record_audit_log
-from app.core.kubernetes import get_apps_client, get_k8s_client, require_cluster_write
+from app.core.kubernetes import (
+    NamespaceName,
+    ResourceName,
+    cluster_identity,
+    get_apps_client,
+    get_k8s_client,
+    require_cluster_write,
+)
 from app.core.manifest_diff import PREVIEW_KINDS, manifest_diff
 
 router = APIRouter(prefix="/actions", tags=["actions"])
 
 
-class DeletePodRequest(BaseModel):
-    name: str
-    namespace: str = "default"
+class PodTarget(BaseModel):
+    name: ResourceName
+    namespace: NamespaceName = "default"
+
+
+class DeletePodRequest(PodTarget, extra="forbid"):
+    pod_uid: str = Field(pattern=r"^\S+$", max_length=128)
+    cluster_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     initiated_by: str = "user"
 
 
@@ -53,40 +65,80 @@ class PodLogsRequest(BaseModel):
     tail_lines: int = Field(default=100, ge=1, le=10000)
 
 
-@router.post("/delete-pod")
-async def delete_pod(req: DeletePodRequest):
-    """Delete (stop) a pod by name."""
-    require_cluster_write()
+def _read_pod_uid(v1: client.CoreV1Api, target: PodTarget) -> str:
     try:
-        v1 = get_k8s_client()
-        await asyncio.to_thread(v1.delete_namespaced_pod, name=req.name, namespace=req.namespace)
-        msg = f"Pod '{req.name}' deleted from namespace '{req.namespace}'"
-        await record_audit_log(
-            action_type="delete_pod",
-            resource_kind="Pod",
-            resource_name=req.name,
+        metadata = v1.read_namespaced_pod(
+            name=target.name, namespace=target.namespace, _request_timeout=(3, 10)
+        ).metadata
+    except ApiException as exc:
+        raise HTTPException(status_code=exc.status or 500, detail=_api_error_message(exc)) from exc
+    if (
+        not metadata
+        or metadata.name != target.name
+        or metadata.namespace != target.namespace
+        or not metadata.uid
+        or metadata.deletion_timestamp
+    ):
+        raise HTTPException(status_code=409, detail="Pod identity is unavailable or deletion is in progress.")
+    return metadata.uid
+
+
+@router.post("/pod-deletion-preview")
+def preview_pod_deletion(req: PodTarget):
+    """Read only the live pod. Never issue a DELETE for a preview."""
+    v1 = get_k8s_client()
+    return {**req.model_dump(), "pod_uid": _read_pod_uid(v1, req), "cluster_id": cluster_identity(v1)}
+
+
+def delete_reviewed_pod(v1: client.CoreV1Api, req: DeletePodRequest) -> dict[str, str]:
+    if req.cluster_id != cluster_identity(v1):
+        raise HTTPException(status_code=409, detail="The active cluster changed. Review the pod again.")
+    changed = "The pod changed. Inspect the current pod before requesting deletion again."
+    if _read_pod_uid(v1, req) != req.pod_uid:
+        raise HTTPException(status_code=409, detail=changed)
+    try:
+        # Check atomically even if the pod was replaced between the read and DELETE.
+        v1.delete_namespaced_pod(
+            name=req.name,
             namespace=req.namespace,
-            initiated_by=req.initiated_by,
-            payload={},
-            status="success",
-            message=msg,
+            body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=req.pod_uid)),
+            _request_timeout=(3, 10),
         )
-        return {"status": "success", "message": msg}
-    except ApiException as e:
-        err_msg = f"Pod '{req.name}' not found in namespace '{req.namespace}'" if e.status == 404 else e.reason
+    except ApiException as exc:
+        detail = changed if exc.status == 409 else _api_error_message(exc)
+        raise HTTPException(status_code=exc.status or 500, detail=detail) from exc
+    return {"status": "success", "message": f"Deletion requested for pod '{req.name}' in namespace '{req.namespace}'."}
+
+
+@router.post("/delete-pod", dependencies=[Depends(require_cluster_write)])
+async def delete_pod(req: DeletePodRequest):
+    """Request deletion of the pod selected in the inventory."""
+    payload = {"pod_uid": req.pod_uid, "cluster_id": req.cluster_id}
+    try:
+        result = await asyncio.to_thread(delete_reviewed_pod, get_k8s_client(), req)
+    except HTTPException as exc:
         await record_audit_log(
             action_type="delete_pod",
             resource_kind="Pod",
             resource_name=req.name,
             namespace=req.namespace,
             initiated_by=req.initiated_by,
-            payload={},
+            payload=payload,
             status="failed",
-            message=err_msg,
+            message=exc.detail,
         )
-        if e.status == 404:
-            raise HTTPException(status_code=404, detail=err_msg)
-        raise HTTPException(status_code=e.status, detail=e.reason)
+        raise
+    await record_audit_log(
+        action_type="delete_pod",
+        resource_kind="Pod",
+        resource_name=req.name,
+        namespace=req.namespace,
+        initiated_by=req.initiated_by,
+        payload=payload,
+        status="success",
+        message=result["message"],
+    )
+    return result
 
 
 @router.post("/scale")

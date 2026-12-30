@@ -184,6 +184,26 @@ These are advisory checks, not authorization for future operations. Other
 controls still reflect the startup policy; Kubernetes can deny any request,
 including a server-side dry-run, even when its control is enabled.
 
+### Pod deletion identity
+
+Permission to delete a name does not identify a particular pod. The drawer
+keeps the selected inventory row's `uid` and `cluster_id` across refreshes.
+For both chat APIs, the backend records `observed_pod` from the pod lists
+used to build the prompt **before inference**. It discards model-supplied
+identities. A permitted card compares that observation with a fresh
+`POST /api/actions/pod-deletion-preview` (`name`, `namespace`), which only
+reads Kubernetes. Missing observations, missing pods and mismatches block
+confirmation, including after loading chat history.
+
+`POST /api/actions/delete-pod` and `delete_pod` via `POST /api/ai/execute-action`
+require `name`, `pod_uid` and `cluster_id` (`namespace` defaults to `default`).
+The [shared executor](../../backend/app/api/actions.py) verifies the cluster,
+reads the named pod and rejects terminating or changed targets. Kubernetes
+also enforces the UID on DELETE, closing the race after that read. A conflict
+(HTTP 409) requires fresh inspection. Normal status updates can change the
+resource version without changing the pod, so interactive deletion pins only
+the UID. Success means deletion was requested, not that a replacement exists.
+
 ## Manifest editing
 
 The [manifest editor](../../frontend/src/components/ManifestModal.tsx) uses

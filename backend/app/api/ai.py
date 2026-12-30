@@ -10,12 +10,20 @@ from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from kubernetes.client import V1DeleteOptions, V1Preconditions
 from kubernetes.client.exceptions import ApiException
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import selectinload
 
-from app.api.actions import _api_error_message, _apply_docs, _load_manifest_docs, _ManifestApplyError
+from app.api.actions import (
+    DeletePodRequest,
+    _api_error_message,
+    _apply_docs,
+    _load_manifest_docs,
+    _ManifestApplyError,
+    delete_reviewed_pod,
+)
 from app.core.agent import (
+    PodIdentities,
     build_stream_prompt,
     get_cluster_context,
     investigate_target,
@@ -378,7 +386,7 @@ def extract_json_objects(text: str) -> list[dict]:
     return results
 
 
-def extract_actions_from_response(response_text: str) -> list[dict]:
+def extract_actions_from_response(response_text: str, observed: PodIdentities | None = None) -> list[dict]:
     """Extract actionable cluster mutation commands while filtering out illustrative examples."""
     pending_actions = []
     fence_matches = list(re.finditer(r"`{2,3}(?:action|json|yaml)?\s*\n?(.*?)\n?`{2,3}", response_text, re.DOTALL))
@@ -390,6 +398,17 @@ def extract_actions_from_response(response_text: str) -> list[dict]:
     if not pending_actions and "```" not in response_text:
         pending_actions = extract_json_objects(response_text)
 
+    for action in pending_actions:
+        if action.get("action") != "delete_pod":
+            continue
+        # A proposal can constrain a later live review, but cannot supply the confirmation.
+        for key in ("observed_pod", "pod_uid", "cluster_id"):
+            action.pop(key, None)
+        name, namespace = action.get("name"), action.get("namespace", "default")
+        if observed and isinstance(name, str) and isinstance(namespace, str):
+            identity = observed.get((namespace, name))
+            if identity:
+                action["observed_pod"] = identity
     return [act for act in pending_actions if act.get("action") != "get_logs"]
 
 
@@ -441,7 +460,8 @@ async def smart_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header(
         logger.exception("Failed to persist chat history; continuing without it")
 
     # Get current cluster context for the AI (aware of target namespace)
-    cluster_context = await asyncio.to_thread(_get_cluster_context, req)
+    observed: PodIdentities = {}
+    cluster_context = await asyncio.to_thread(_get_cluster_context, req, observed)
 
     system_prompt = f"""You are K8Pilot, an expert AI Kubernetes site reliability engineer (SRE) and operations assistant.
 
@@ -459,7 +479,7 @@ YOUR CAPABILITIES:
 2. CLUSTER ACTIONS:
    When the user explicitly asks to perform an action on the cluster (or when an operational fix is necessary):
    Respond with a JSON action block wrapped in ```action ... ``` code tags:
-   - {{"action": "delete_pod", "name": "<pod-name>", "namespace": "<ns>"}} — Delete a pod (triggering recreate)
+   - {{"action": "delete_pod", "name": "<pod-name>", "namespace": "<ns>"}} — Delete a pod (replacement is not guaranteed)
    - {{"action": "delete_namespace", "name": "<namespace>"}} — Only if explicitly requested. Never supply confirmation.
    - {{"action": "scale", "deployment": "<name>", "namespace": "<ns>", "replicas": <n>}} — Scale a deployment
    - {{"action": "restart", "deployment": "<name>", "namespace": "<ns>"}} — Rollout restart a deployment
@@ -482,72 +502,7 @@ CURRENT CLUSTER STATE:
     response_text = llm_response.get("response", "")
     use_model = llm_response.get("model", settings.ollama_model)
 
-    # ── Action extraction with safety check ──────────────────────────────────
-    def is_example_text(full_text: str, match_pos: int) -> bool:
-        """Check if action is merely mentioned as a conversational example."""
-        lookback = full_text[max(0, match_pos - 150) : match_pos].lower()
-        indicators = ["for example", "such as", "e.g.", "like this:", "here is an example", "what's your first command"]
-        return any(ind in lookback for ind in indicators)
-
-    def extract_json_objects(text: str) -> list[dict]:
-        """Find all top-level JSON objects containing an 'action' key."""
-        results = []
-        i = 0
-        while i < len(text):
-            if text[i] == "{":
-                depth = 0
-                in_string = False
-                escape = False
-                start = i
-                for j in range(i, len(text)):
-                    ch = text[j]
-                    if escape:
-                        escape = False
-                        continue
-                    if ch == "\\" and in_string:
-                        escape = True
-                        continue
-                    if ch == '"':
-                        in_string = not in_string
-                        continue
-                    if not in_string:
-                        if ch == "{":
-                            depth += 1
-                        elif ch == "}":
-                            depth -= 1
-                            if depth == 0:
-                                candidate = text[start : j + 1]
-                                if not is_example_text(text, start):
-                                    try:
-                                        parsed = json.loads(candidate)
-                                        if isinstance(parsed, dict) and "action" in parsed:
-                                            results.append(parsed)
-                                    except json.JSONDecodeError:
-                                        pass
-                                i = j + 1
-                                break
-                else:
-                    i += 1
-                    continue
-            else:
-                i += 1
-        return results
-
-    pending_actions = []
-
-    # 1. Check for ```action code fences
-    fence_matches = list(re.finditer(r"`{2,3}(?:action|json|yaml)?\s*\n?(.*?)\n?`{2,3}", response_text, re.DOTALL))
-    for m in fence_matches:
-        if not is_example_text(response_text, m.start()):
-            extracted = extract_json_objects(m.group(1))
-            pending_actions.extend(extracted)
-
-    # 2. If nothing found in fences, scan full text (ignoring example contexts)
-    if not pending_actions and "```" not in response_text:
-        pending_actions = extract_json_objects(response_text)
-
-    # Filter out read-only queries like 'get_logs' from requiring authorization
-    action_candidates = [act for act in pending_actions if act.get("action") != "get_logs"]
+    action_candidates = extract_actions_from_response(response_text, observed)
 
     # Persist assistant reply to database
     try:
@@ -622,6 +577,9 @@ async def execute_action_endpoint(req: dict, x_confirm_namespace: str | None = H
         name = req.get("name")
         namespace = resource_name = name if isinstance(name, str) and 0 < len(name) <= 63 else "unknown"
         audit_payload = {key: req[key] for key in ("namespace_uid", "cluster_id") if key in req}
+    elif action == "delete_pod":
+        resource_name = req.get("name") or "unknown"
+        audit_payload = {key: req[key] for key in ("pod_uid", "cluster_id") if key in req}
     kind_map = {
         "delete_pod": "Pod",
         "scale": "Deployment",
@@ -693,9 +651,9 @@ Provide recommendations in a structured format with estimated savings."""
     return await _dispatch_llm(prompt, model=req.model, api_key=x_gemini_api_key)
 
 
-def _get_cluster_context(req: AnalyzeRequest) -> str:
+def _get_cluster_context(req: AnalyzeRequest, observed: PodIdentities) -> str:
     """Gather current cluster state for AI context, supporting target namespace."""
-    return get_cluster_context(req.context or "")
+    return get_cluster_context(req.context or "", observed)
 
 
 def _execute_action(action_data: dict, *, confirm_namespace: str | None = None) -> dict:
@@ -704,13 +662,15 @@ def _execute_action(action_data: dict, *, confirm_namespace: str | None = None) 
     namespace = action_data.get("namespace", "default")
 
     if action == "delete_pod":
-        name = action_data["name"]
-        v1 = get_k8s_client()
-        v1.delete_namespaced_pod(name=name, namespace=namespace)
-        return {
-            "status": "success",
-            "message": f"Done! Pod '{name}' has been deleted from namespace '{namespace}'. If it's managed by a Deployment, a new pod will be created automatically.",
-        }
+        if action_data.get("kind", "Pod") != "Pod":
+            raise HTTPException(status_code=400, detail="Conflicting pod deletion targets.")
+        try:
+            request = DeletePodRequest.model_validate(
+                {k: v for k, v in action_data.items() if k not in ("action", "kind")}
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail="Review the named pod before confirming deletion.") from exc
+        return delete_reviewed_pod(get_k8s_client(), request)
 
     elif action == "scale":
         deployment = action_data["deployment"]
@@ -891,7 +851,8 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
                 yield f"event: step\ndata: {json.dumps(step)}\n\n"
 
         # 3. Construct prompt incorporating cluster context and investigated evidence
-        cluster_context = await asyncio.to_thread(_get_cluster_context, req)
+        observed: PodIdentities = {}
+        cluster_context = await asyncio.to_thread(_get_cluster_context, req, observed)
         full_prompt = build_stream_prompt(req.context, evidence_text, cluster_context, history_context)
 
         # 4. Stream tokens from LLM
@@ -921,7 +882,7 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
         response_text = "".join(full_response)
 
         # 5. Extract pending actions safely
-        action_candidates = extract_actions_from_response(response_text)
+        action_candidates = extract_actions_from_response(response_text, observed)
         if action_candidates:
             yield f"event: action\ndata: {json.dumps(action_candidates)}\n\n"
 
