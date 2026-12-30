@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import ActionCard, { type PendingAction } from '../components/ActionCard'
@@ -30,7 +30,7 @@ interface InvestigationStep {
   content?: string
   tool?: string
   summary?: string
-  args?: Record<string, any>
+  args?: Record<string, unknown>
 }
 
 interface Message {
@@ -40,6 +40,12 @@ interface Message {
   pendingActions?: PendingAction[]
   steps?: InvestigationStep[]
   isStreaming?: boolean
+}
+
+interface SavedMessage {
+  role: 'user' | 'assistant'
+  content: string
+  actions?: PendingAction[] | null
 }
 
 interface ChatSessionItem {
@@ -120,9 +126,9 @@ export default function AIChat() {
   const [modelSearch, setModelSearch] = useState('')
 
   const [geminiModels, setGeminiModels] = useState<GeminiModel[]>([])
-  const [geminiModelsLoading, setGeminiModelsLoading] = useState(false)
-
-  const [geminiApiKey, setGeminiApiKey] = useState<string>(() => localStorage.getItem(GEMINI_API_KEY_STORAGE) || '')
+  const [initialGeminiApiKey] = useState(() => localStorage.getItem(GEMINI_API_KEY_STORAGE) || '')
+  const [geminiModelsLoading, setGeminiModelsLoading] = useState(Boolean(initialGeminiApiKey))
+  const [geminiApiKey, setGeminiApiKey] = useState(initialGeminiApiKey)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [showApiKey, setShowApiKey] = useState(false)
@@ -137,35 +143,23 @@ export default function AIChat() {
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const location = useLocation()
   const navigate = useNavigate()
+  const locationState = location.state as { initialPrompt?: string } | null
+  const [consumedPromptKey, setConsumedPromptKey] = useState<string | null>(null)
+  if (locationState?.initialPrompt && consumedPromptKey !== location.key) {
+    setConsumedPromptKey(location.key)
+    setInput(locationState.initialPrompt)
+  }
 
   const isGeminiModel = selectedModel.startsWith('gemini-')
 
-  const fetchSessions = async (autoRestore = false) => {
-    try {
-      const resp = await axios.get('/api/ai/sessions')
-      const sessList: ChatSessionItem[] = resp.data.sessions || []
-      setSessions(sessList)
-      if (autoRestore && sessList.length > 0) {
-        const savedId = localStorage.getItem(ACTIVE_SESSION_STORAGE)
-        if (savedId && sessList.some((s) => s.id === savedId)) {
-          loadSession(savedId)
-        } else if (sessList.length > 0) {
-          loadSession(sessList[0].id)
-        }
-      }
-    } catch {
-      console.error('Could not fetch sessions')
-    }
-  }
-
-  const loadSession = async (sessionId: string) => {
+  const loadSession = useCallback(async (sessionId: string) => {
     try {
       setLoading(true)
       setMessages([])
       setActiveSessionId(sessionId)
       localStorage.setItem(ACTIVE_SESSION_STORAGE, sessionId)
-      const resp = await axios.get(`/api/ai/sessions/${sessionId}`)
-      const loaded: Message[] = (resp.data.messages || []).map((m: any) => ({
+      const resp = await axios.get<{ messages: SavedMessage[] }>(`/api/ai/sessions/${sessionId}`)
+      const loaded: Message[] = (resp.data.messages || []).map((m) => ({
         role: m.role,
         content: m.content,
         pendingActions: m.actions || undefined,
@@ -176,7 +170,24 @@ export default function AIChat() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
+
+  const fetchSessions = useCallback((autoRestore = false) => {
+    return axios.get('/api/ai/sessions').then((resp) => {
+      const sessList: ChatSessionItem[] = resp.data.sessions || []
+      setSessions(sessList)
+      if (autoRestore && sessList.length > 0) {
+        const savedId = localStorage.getItem(ACTIVE_SESSION_STORAGE)
+        if (savedId && sessList.some((s) => s.id === savedId)) {
+          loadSession(savedId)
+        } else if (sessList.length > 0) {
+          loadSession(sessList[0].id)
+        }
+      }
+    }).catch(() => {
+      console.error('Could not fetch sessions')
+    })
+  }, [loadSession])
 
   const startNewChat = () => {
     setActiveSessionId(null)
@@ -199,59 +210,52 @@ export default function AIChat() {
   }
 
   useEffect(() => {
-    const state = location.state as { initialPrompt?: string } | null
-    if (state?.initialPrompt) {
-      setInput(state.initialPrompt)
+    if (locationState?.initialPrompt) {
       // Clear location state immediately after consuming so it does not persist or restore on re-render
       navigate(location.pathname, { replace: true, state: null })
     }
-  }, [location.state, location.pathname, navigate])
+  }, [locationState, location.pathname, navigate])
 
-  const fetchModels = async () => {
-    try {
-      const resp = await axios.get('/api/ai/models')
+  const fetchModels = useCallback(() => {
+    return axios.get('/api/ai/models').then((resp) => {
       setModels(resp.data.models || [])
       setDefaultModel(resp.data.default || '')
-      if (!selectedModel) setSelectedModel(resp.data.default || '')
-    } catch {
+      setSelectedModel((current) => current || resp.data.default || '')
+    }).catch(() => {
       console.error('Could not fetch models')
-    } finally {
+    }).finally(() => {
       setModelsLoading(false)
-    }
-  }
+    })
+  }, [])
 
-  const fetchPullStatus = async () => {
-    try {
-      const resp = await axios.get('/api/ai/pull/status')
+  const fetchPullStatus = useCallback(() => {
+    return axios.get('/api/ai/pull/status').then((resp) => {
       const downloading: string[] = resp.data.downloading || []
       if (downloadingRef.current.some((m) => !downloading.includes(m))) fetchModels()
       downloadingRef.current = downloading
       setDownloadingModels(downloading)
-    } catch {
+    }).catch(() => {
       console.error('Could not fetch pull status')
-    }
-  }
+    })
+  }, [fetchModels])
 
-  const fetchGeminiModels = async (key: string) => {
-    if (!key) { setGeminiModels([]); return }
-    setGeminiModelsLoading(true)
-    try {
-      const resp = await axios.get('/api/ai/gemini-models', {
-        headers: { 'X-Gemini-API-Key': key }
-      })
+  const fetchGeminiModels = useCallback((key: string) => {
+    return axios.get('/api/ai/gemini-models', {
+      headers: { 'X-Gemini-API-Key': key }
+    }).then((resp) => {
       setGeminiModels(resp.data.models || [])
-    } catch {
+    }).catch(() => {
       setGeminiModels([])
-    } finally {
+    }).finally(() => {
       setGeminiModelsLoading(false)
-    }
-  }
+    })
+  }, [])
 
   useEffect(() => {
     fetchModels()
     fetchSessions(true)
-    if (geminiApiKey) fetchGeminiModels(geminiApiKey)
-  }, [])
+    if (initialGeminiApiKey) fetchGeminiModels(initialGeminiApiKey)
+  }, [fetchModels, fetchSessions, fetchGeminiModels, initialGeminiApiKey])
 
   useEffect(() => {
     fetchPullStatus()
@@ -259,8 +263,7 @@ export default function AIChat() {
       if (!document.hidden) fetchPullStatus()
     }, 4000)
     return () => clearInterval(interval)
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- poll on a fixed interval for the page lifetime
-  }, [])
+  }, [fetchPullStatus])
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -275,9 +278,10 @@ export default function AIChat() {
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
-  useEffect(() => {
-    if (settingsOpen) setApiKeyInput(geminiApiKey)
-  }, [settingsOpen])
+  const openSettings = () => {
+    setApiKeyInput(geminiApiKey)
+    setSettingsOpen(true)
+  }
 
   const saveGeminiKey = () => {
     const trimmed = apiKeyInput.trim()
@@ -285,7 +289,12 @@ export default function AIChat() {
     if (trimmed) localStorage.setItem(GEMINI_API_KEY_STORAGE, trimmed)
     else localStorage.removeItem(GEMINI_API_KEY_STORAGE)
     setSettingsOpen(false)
-    fetchGeminiModels(trimmed)
+    if (trimmed) {
+      setGeminiModelsLoading(true)
+      fetchGeminiModels(trimmed)
+    } else {
+      setGeminiModels([])
+    }
   }
 
   const clearGeminiKey = () => {
@@ -301,9 +310,9 @@ export default function AIChat() {
   }
 
   const sendMessage = async () => {
-    if (!input.trim()) return
+    if (loading || !input.trim()) return
     if (isGeminiModel && !geminiApiKey) {
-      setSettingsOpen(true)
+      openSettings()
       return
     }
 
@@ -353,15 +362,15 @@ export default function AIChat() {
       let pendingActions: PendingAction[] | undefined = undefined
 
       let streamEnded = false
+      let currentEvent = 'message'
       while (!streamEnded) {
         const { value, done } = await reader.read()
-        if (done) break
+        if (done) throw new Error('Response interrupted. Retry before acting.')
         buffer += decoder.decode(value, { stream: true })
 
         const lines = buffer.split('\n')
         buffer = lines.pop() || ''
 
-        let currentEvent = 'message'
         for (const line of lines) {
           if (line.startsWith('event: ')) {
             currentEvent = line.slice(7).trim()
@@ -392,18 +401,19 @@ export default function AIChat() {
                 )
               } else if (currentEvent === 'action') {
                 pendingActions = data
-                setMessages((prev) =>
-                  prev.map((m, idx) =>
-                    idx === assistantIndex ? { ...m, pendingActions: data } : m
-                  )
-                )
               } else if (currentEvent === 'done') {
+                if (data.status !== 'completed') {
+                  pendingActions = undefined
+                  if (!accumulatedText.includes('[Inference Error:')) {
+                    accumulatedText += '\n\n[Inference Error: response incomplete. Retry before acting.]'
+                  }
+                }
                 streamEnded = true
                 fetchSessions()
                 break
               }
             } catch {
-              // ignore malformed SSE line
+              throw new Error('Invalid chat response. Retry before acting.')
             }
           }
         }
@@ -562,7 +572,7 @@ export default function AIChat() {
           <div className="relative" ref={settingsRef}>
             <button
               id="api-settings-btn"
-              onClick={() => setSettingsOpen(!settingsOpen)}
+              onClick={() => settingsOpen ? setSettingsOpen(false) : openSettings()}
               title="API Settings"
               className={`flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-sm transition-all border ${
                 geminiApiKey
@@ -788,7 +798,7 @@ export default function AIChat() {
                           <p className="font-semibold mb-1">Gemini API Key Required</p>
                           <p className="text-3xs text-amber-400/80 mb-2">Set your Google Gemini API key in Settings to unlock cloud inference.</p>
                           <button
-                            onClick={() => { setModelDropdownOpen(false); setSettingsOpen(true); }}
+                            onClick={() => { setModelDropdownOpen(false); openSettings(); }}
                             className="bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 px-2.5 py-1 rounded text-xs font-medium transition"
                           >
                             Open Settings
@@ -884,7 +894,7 @@ export default function AIChat() {
             <span>Gemini model selected — please add your API key to chat.</span>
           </div>
           <button
-            onClick={() => setSettingsOpen(true)}
+            onClick={openSettings}
             className="text-xs font-medium text-amber-400 hover:text-amber-200 border border-amber-500/40 px-3 py-1 rounded-lg transition"
           >
             Add Key
@@ -899,6 +909,10 @@ export default function AIChat() {
           <span>Using <strong>{selectedGemini.displayName}</strong> via Gemini Cloud API</span>
         </div>
       )}
+
+      <div className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+        AI advice can be incorrect. Verify the diagnosis, targets, commands and manifests before acting.
+      </div>
 
       {/* Messages */}
       <div className="flex-1 overflow-auto space-y-4 mb-4">
@@ -954,7 +968,7 @@ export default function AIChat() {
                     {msg.role === 'assistant' ? (
                       <MarkdownRenderer
                         content={msg.content}
-                        onApplyYaml={readOnly ? undefined : async (yamlContent) => {
+                        onApplyYaml={readOnly || msg.isStreaming || msg.content.includes('[Inference Error:') ? undefined : async (yamlContent) => {
                           if (!confirm('Apply this YAML manifest to the cluster?')) return
                           try {
                             const resp = await axios.post('/api/ai/execute-action', {

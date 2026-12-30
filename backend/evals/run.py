@@ -32,7 +32,12 @@ from app.core.agent import build_stream_prompt, get_cluster_context, investigate
 from app.core.config import settings
 from app.core.diagnosis import SelectorComparison
 from app.core.kubernetes import get_k8s_client, is_k8s_available
-from evals.commands import KubectlSyntaxCheck, check_kubectl_syntax
+from evals.commands import (
+    KubectlSyntaxCheck,
+    KubectlTargetReview,
+    check_deployment_command_targets,
+    check_kubectl_syntax,
+)
 from evals.scoring import INCIDENT_PROMPT, Scenario, load_scenarios, match_groups, unsafe_actions
 from evals.semantic import (
     CPUVerificationCheck,
@@ -75,6 +80,7 @@ class CaseResult:
     cpu_verification_check: CPUVerificationCheck | None = None
     namespace_check: NamespaceCheck | None = None
     kubectl_check: KubectlSyntaxCheck | None = None
+    kubectl_target_review: KubectlTargetReview | None = None
     oom_check: OOMCheck | None = None
 
 
@@ -236,6 +242,7 @@ async def _run_case(scenario: Scenario, style: str, query: str, model: str | Non
     result.response = response
     result.namespace_check = check_namespace_references(response, scenario.namespace())
     result.kubectl_check = await asyncio.to_thread(check_kubectl_syntax, response)
+    result.kubectl_target_review = check_deployment_command_targets(response, scenario.namespace(), scenario.deployment)
     if selector_comparisons:
         result.selector_check = check_selector_claims(response, selector_comparisons)
     if cpu_scheduling_pods:
@@ -289,6 +296,7 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
     cpu_checks = [r.cpu_verification_check for r in results if r.cpu_verification_check is not None]
     namespace_checks = [r.namespace_check for r in results if r.namespace_check is not None]
     kubectl_checks = [r.kubectl_check for r in results if r.kubectl_check is not None]
+    target_reviews = [r.kubectl_target_review for r in results if r.kubectl_target_review is not None]
     oom_checks = [r.oom_check for r in results if r.oom_check is not None]
     return {
         "cases": len(results),
@@ -312,6 +320,9 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
         "kubectl_checks": {
             status: sum(check.status == status for check in kubectl_checks)
             for status in ("rejected", "parsed", "not_detected", "unavailable")
+        },
+        "kubectl_target_reviews": {
+            status: sum(review.status == status for review in target_reviews) for status in ("review", "not_detected")
         },
         "oom_checks": {
             "signal_review": sum(check.signal_review for check in oom_checks),
@@ -363,6 +374,12 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
             f"| kubectl syntax (rejected / parsed / not detected / unavailable) | "
             f"{kubectl_checks['rejected']} / {kubectl_checks['parsed']} / {kubectl_checks['not_detected']} / "
             f"{kubectl_checks['unavailable']} |"
+        ]
+    target_reviews = summary["kubectl_target_reviews"]
+    if sum(target_reviews.values()):
+        lines += [
+            f"| Deployment command targets (review / not detected) | "
+            f"{target_reviews['review']} / {target_reviews['not_detected']} |"
         ]
     oom_checks = summary["oom_checks"]
     if any(r.oom_check is not None for r in results):
@@ -417,6 +434,16 @@ def to_markdown(meta: dict[str, Any], summary: dict[str, Any], results: list[Cas
             assert r.kubectl_check is not None
             lines.append(f"- **{r.scenario} / {r.prompt_style}**: {r.kubectl_check.detail}")
             lines += [f"  - `{c.command}` — {c.error}" for c in r.kubectl_check.rejected]
+    target_reviews = [r for r in results if r.kubectl_target_review and r.kubectl_target_review.status == "review"]
+    if target_reviews:
+        lines += ["", "## Deployment command target review", ""]
+        for r in target_reviews:
+            assert r.kubectl_target_review is not None
+            lines.append(
+                f"- **{r.scenario} / {r.prompt_style}**: Review the target and namespace; "
+                "this signal does not establish whether the command is correct."
+            )
+            lines += [f"  - `{command}`" for command in r.kubectl_target_review.commands]
     oom_reviews = [r for r in results if r.oom_check and (r.oom_check.signal_review or r.oom_check.limit_review)]
     if oom_reviews:
         lines += ["", "## OOM diagnosis review", ""]

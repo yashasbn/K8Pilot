@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import axios from 'axios'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useRef } from 'react'
 import { useNavigate, useOutletContext } from 'react-router-dom'
 import { useResourceAccess } from '../lib/clusterAccess'
 import {
@@ -36,6 +36,26 @@ interface Pod {
   container_details: { name: string; ready: boolean; image: string; state: string; reason: string }[]
 }
 
+interface PodMetric {
+  cpu_display: string
+  memory_display: string
+}
+
+interface PodEvent {
+  type: string
+  reason: string
+  message: string
+  timestamp: string | null
+  involved_object?: { name: string }
+}
+
+function podError(error: unknown): { status?: number; message: string } {
+  if (axios.isAxiosError<{ detail?: string }>(error)) {
+    return { status: error.response?.status, message: error.response?.data?.detail || error.message }
+  }
+  return { message: error instanceof Error ? error.message : 'Unknown error' }
+}
+
 export default function Pods() {
   const context = useOutletContext<string | null>()
   return <PodList key={context} context={context} />
@@ -60,7 +80,7 @@ function PodList({ context }: { context: string | null }) {
 
   const { data: metricsData } = useQuery({
     queryKey: ['cluster-metrics', context],
-    queryFn: () => axios.get('/api/cluster/metrics').then(r => r.data),
+    queryFn: () => axios.get<{ pods: Record<string, PodMetric> }>('/api/cluster/metrics').then(r => r.data),
     refetchInterval: 10000,
   })
 
@@ -278,7 +298,7 @@ function PodDrawer({
 }: {
   pod: Pod
   current?: Pod
-  metric?: any
+  metric?: PodMetric
   onClose: () => void
   onRefresh: () => void
   onDiagnose: (prompt: string) => void
@@ -303,41 +323,35 @@ function PodDrawer({
   const [termCmd, setTermCmd] = useState('')
   const [termHistory, setTermHistory] = useState<{ cmd: string; output: string; error?: boolean }[]>([])
   const [termRunning, setTermRunning] = useState(false)
-  const [logs, setLogs] = useState<string>('')
-  const [logsLoading, setLogsLoading] = useState(false)
   const [copied, setCopied] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const logsEndRef = useRef<HTMLDivElement>(null)
 
-  const fetchLogs = async () => {
-    setLogsLoading(true)
-    try {
-      const resp = await axios.post('/api/actions/logs', {
+  const { data: logData, error: logError, isFetching: logsLoading, refetch: fetchLogs } = useQuery({
+    queryKey: ['pod-logs', context, pod.cluster_id, pod.uid, pod.namespace, pod.name, tailLines],
+    queryFn: async () => {
+      const resp = await axios.post<{ logs: string }>('/api/actions/logs', {
         name: pod.name,
         namespace: pod.namespace,
         tail_lines: tailLines,
       })
-      setLogs(resp.data.logs || 'No logs found for this container.')
-    } catch (err: any) {
-      setLogs(`Error fetching logs: ${err?.response?.data?.detail || err.message}`)
-    } finally {
-      setLogsLoading(false)
-    }
-  }
+      return resp.data.logs || 'No logs found for this container.'
+    },
+    enabled: tab === 'logs',
+    retry: false,
+    refetchOnWindowFocus: false,
+  })
+  const logs = logError ? `Error fetching logs: ${podError(logError).message}` : logData || ''
 
   const { data: podEventsData } = useQuery({
     queryKey: ['pod-events', context, pod.namespace, pod.name],
-    queryFn: () => axios.get(`/api/cluster/events?namespace=${pod.namespace}&limit=50`).then(r => r.data),
+    queryFn: () => axios.get<{ events: PodEvent[] }>(`/api/cluster/events?namespace=${pod.namespace}&limit=50`).then(r => r.data),
     refetchInterval: 15000,
   })
 
   const podEvents = (podEventsData?.events || []).filter(
-    (e: any) => e.involved_object?.name === pod.name
+    (e: PodEvent) => e.involved_object?.name === pod.name
   )
-
-  useEffect(() => {
-    if (tab === 'logs') fetchLogs()
-  }, [pod.name, pod.namespace, tailLines, tab])
 
   const runTermCmd = async () => {
     const cmd = termCmd.trim()
@@ -351,10 +365,10 @@ function PodDrawer({
         command: cmd,
       })
       setTermHistory((prev) => [...prev, { cmd, output: resp.data.output || '(no output)' }])
-    } catch (err: any) {
-      if (err.response?.status === 403) void access.refetch()
-      const errMsg = err?.response?.data?.detail || err.message || 'Command failed'
-      setTermHistory((prev) => [...prev, { cmd, output: errMsg, error: true }])
+    } catch (err: unknown) {
+      const { status, message } = podError(err)
+      if (status === 403) void access.refetch()
+      setTermHistory((prev) => [...prev, { cmd, output: message, error: true }])
     } finally {
       setTermRunning(false)
     }
@@ -376,10 +390,11 @@ function PodDrawer({
       })
       onRefresh()
       onClose()
-    } catch (err: any) {
-      if (err.response?.status === 403) void access.refetch()
-      alert(`Failed to delete pod: ${err?.response?.data?.detail || err.message}`)
-      if (err.response?.status === 404 || err.response?.status === 409) {
+    } catch (err: unknown) {
+      const { status, message } = podError(err)
+      if (status === 403) void access.refetch()
+      alert(`Failed to delete pod: ${message}`)
+      if (status === 404 || status === 409) {
         onRefresh()
         onClose()
       }
@@ -540,7 +555,7 @@ Provide a structured technical diagnosis:
 
               <div className="flex items-center gap-2">
                 <button
-                  onClick={fetchLogs}
+                  onClick={() => void fetchLogs()}
                   className="flex items-center gap-1 text-gray-400 hover:text-gray-200 px-2 py-1 rounded hover:bg-gray-800 transition"
                 >
                   <RefreshCw size={12} className={logsLoading ? 'animate-spin' : ''} />
@@ -571,7 +586,7 @@ Provide a structured technical diagnosis:
                 No events recorded specifically for this pod.
               </div>
             ) : (
-              podEvents.map((ev: any, idx: number) => (
+              podEvents.map((ev: PodEvent, idx: number) => (
                 <div key={idx} className="p-3.5 bg-gray-800/40 border border-gray-800 rounded-lg text-xs space-y-1">
                   <div className="flex items-center justify-between">
                     <span className={`font-semibold ${ev.type === 'Warning' ? 'text-rose-400' : 'text-gray-200'}`}>

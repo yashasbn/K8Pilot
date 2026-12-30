@@ -1,4 +1,5 @@
 import { Outlet, Link, useLocation } from 'react-router-dom'
+import { Suspense } from 'react'
 import { Activity, Box, Layers, Network, MessageSquare, ShieldCheck, AlertOctagon } from 'lucide-react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
@@ -116,7 +117,9 @@ export default function Layout() {
       {/* Main content */}
       <main className="flex-1 overflow-auto p-6 bg-gray-950">
         <ClusterReadOnlyContext.Provider value={readOnly || switchContextMutation.isPending}>
-          <Outlet context={contextData?.active_context ?? null} />
+          <Suspense fallback={<div role="status" className="text-gray-400">Loading page...</div>}>
+            <Outlet context={contextData?.active_context ?? null} />
+          </Suspense>
         </ClusterReadOnlyContext.Provider>
       </main>
     </div>

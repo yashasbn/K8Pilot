@@ -13,7 +13,7 @@ export interface IncidentItem {
     message?: string
     restarts?: number
     recommended_action?: string
-    action_payload?: Record<string, any>
+    action_payload?: Record<string, unknown>
     detected_at?: string
     last_seen?: string
     healed_at?: string
@@ -28,7 +28,7 @@ export interface IncidentItem {
       generation: number
       restarted_at: string
     }
-    [key: string]: any
+    [key: string]: unknown
   } | null
   status: 'open' | 'resolved' | 'dismissed'
   created_at: string | null

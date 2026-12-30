@@ -2,8 +2,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import axios from 'axios'
-import { MemoryRouter, Outlet, Route, Routes } from 'react-router-dom'
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Link, MemoryRouter, Outlet, Route, Routes } from 'react-router-dom'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ClusterReadOnlyContext } from '../lib/clusterAccess'
 import AIChat from './AIChat'
 
@@ -20,7 +20,7 @@ const pod = { name: 'web-0', namespace: 'shop' }
 const identity = { pod_uid: 'original', cluster_id: 'reviewed' }
 const deletion = { action: 'delete_pod', ...pod, observed_pod: identity }
 
-function renderChat(action: Record<string, unknown> | Record<string, unknown>[] = proposal, readOnly = false, content = 'Proposal') {
+function renderChat(action: Record<string, unknown> | Record<string, unknown>[] = proposal, readOnly = false, content = 'Proposal', initialPrompt?: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   mockedAxios.get.mockImplementation(async (url, config) => {
     if (url === '/api/ai/sessions') {
@@ -35,7 +35,8 @@ function renderChat(action: Record<string, unknown> | Record<string, unknown>[] 
   const page = (context: string) => (
     <QueryClientProvider client={client}>
       <ClusterReadOnlyContext.Provider value={readOnly}>
-        <MemoryRouter>
+        <MemoryRouter initialEntries={[{ pathname: '/', state: initialPrompt ? { initialPrompt } : null }]}>
+          {initialPrompt && <Link to="/" state={{ initialPrompt: 'Second investigation' }}>New investigation</Link>}
           <Routes>
             <Route element={<Outlet context={context} />}>
               <Route index element={<AIChat />} />
@@ -64,9 +65,71 @@ describe('AI chat action approval', () => {
     localStorage.clear()
   })
 
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('does not offer copy or apply for an empty code fence in a saved reply', async () => {
+    renderChat([], false, 'Missing manifest\n\n```yaml\n```')
+    expect(await screen.findByText('Missing manifest')).toBeVisible()
+    expect(screen.queryByText('undefined')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Copy' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Apply to Cluster' })).not.toBeInTheDocument()
+  })
+
+  it.each(['completed', 'error', 'disconnected'])('gates streamed actions and YAML on completion: %s', async status => {
+    const user = renderChat([])
+    await screen.findByText('Proposal')
+    const encoder = new TextEncoder()
+    let writer!: ReadableStreamDefaultController<Uint8Array>
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { writer = controller } })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(stream)))
+    await user.type(screen.getByPlaceholderText('Ask about your cluster...'), 'Generate a service{Enter}')
+    writer.enqueue(encoder.encode('event: token\n'))
+    writer.enqueue(encoder.encode('data: {"text":"```yaml\\nkind: Service\\n```"}\n\nevent: action\ndata: [{"action":"create","manifest":"kind: Service"}]\n\n'))
+    expect(await screen.findByRole('button', { name: 'Copy' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Apply to Cluster' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Confirm & Run' })).not.toBeInTheDocument()
+    if (status !== 'disconnected') writer.enqueue(encoder.encode(`event: done\ndata: {"status":"${status}"}\n\n`))
+    writer.close()
+    if (status === 'completed') {
+      expect(await screen.findByRole('button', { name: 'Confirm & Run' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Apply to Cluster' })).toBeEnabled()
+    } else {
+      expect(await screen.findByText(/Retry before acting/)).toBeVisible()
+      expect(screen.queryByRole('button', { name: 'Confirm & Run' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Apply to Cluster' })).not.toBeInTheDocument()
+    }
+  })
+
+  it('consumes navigation prompts without restoring an earlier draft', async () => {
+    const user = renderChat(proposal, false, 'Proposal', 'First investigation')
+    const input = screen.getByPlaceholderText('Ask about your cluster...')
+    expect(input).toHaveValue('First investigation')
+    await user.clear(input)
+    await user.type(input, 'Edited draft')
+    await user.click(screen.getByRole('link', { name: 'New investigation' }))
+    expect(input).toHaveValue('Second investigation')
+    await user.type(input, '!')
+    expect(input).toHaveValue('Second investigation!')
+  })
+
+  it('restores the saved API key when settings reopen after an unsaved edit', async () => {
+    localStorage.setItem('k8pilot_gemini_api_key', 'saved-test-value')
+    const user = renderChat()
+    await user.click(screen.getByTitle('API Settings'))
+    const keyInput = screen.getByPlaceholderText('AIza...')
+    expect(keyInput).toHaveValue('saved-test-value')
+    await user.clear(keyInput)
+    await user.type(keyInput, 'unsaved-test-value')
+    await user.click(screen.getByTitle('API Settings'))
+    await user.click(screen.getByTitle('API Settings'))
+    expect(screen.getByPlaceholderText('AIza...')).toHaveValue('saved-test-value')
+  })
+
   it('keeps saved actions and YAML visible without allowing writes in read-only mode', async () => {
     renderChat({ action: 'restart', deployment: 'web' }, true, '```yaml\nkind: Service\n```')
     expect(await screen.findByRole('button', { name: 'Confirm & Run' })).toBeDisabled()
+    expect(screen.getByText(/AI advice can be incorrect/)).toBeVisible()
+    expect(screen.getByText(/Permission does not mean the action is appropriate/)).toBeVisible()
     expect(screen.getByRole('button', { name: 'Copy' })).toBeEnabled()
     expect(screen.queryByRole('button', { name: 'Apply to Cluster' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled()

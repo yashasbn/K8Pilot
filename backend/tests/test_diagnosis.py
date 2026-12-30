@@ -10,7 +10,13 @@ from kubernetes import client
 from pydantic import SecretStr
 
 from app.api.ai import AnalyzeRequest, stream_chat
-from app.core.agent import investigate_target, tool_get_pod_status, tool_get_pvc_status
+from app.core.agent import (
+    investigate_target,
+    stream_gemini_tokens,
+    stream_ollama_tokens,
+    tool_get_pod_status,
+    tool_get_pvc_status,
+)
 from app.core.diagnosis import resource_findings, selector_findings, storage_findings
 from app.main import app
 from evals.commands import check_kubectl_syntax
@@ -316,6 +322,80 @@ class SelectorEvidenceTests(unittest.IsolatedAsyncioTestCase):
         status.return_value["findings"] = []
         steps = [step async for step in investigate_target("Pod/batch in namespace dev")]
         self.assertEqual(steps[-1]["oom_pods"], [])
+
+
+class InferenceStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_providers_require_a_successful_completion_after_tokens(self):
+        for provider, first, success, truncated in (
+            ("ollama", '{"response":"draft"}', '{"done":true}', '{"done":true,"done_reason":"length"}'),
+            (
+                "gemini",
+                'data: {"candidates":[{"content":{"parts":[{"text":"draft"}]}}]}',
+                'data: {"candidates":[{"finishReason":"STOP"}]}',
+                'data: {"candidates":[{"finishReason":"MAX_TOKENS"}]}',
+            ),
+        ):
+            for last in (success, truncated, "", "data: invalid" if provider == "gemini" else "invalid"):
+                with self.subTest(provider=provider, last=last), patch("app.core.agent.httpx.AsyncClient") as client:
+                    stream = MagicMock()
+                    client.return_value.__aenter__.return_value.stream = stream
+                    response = httpx.Response(
+                        200, request=httpx.Request("POST", "http://test"), text=first + "\n" + last
+                    )
+                    stream.return_value.__aenter__.return_value = response
+                    tokens = (
+                        stream_ollama_tokens("query", "model")
+                        if provider == "ollama"
+                        else stream_gemini_tokens("query", "model", "test")
+                    )
+                    self.assertEqual(await anext(tokens), "draft")
+                    if last == success:
+                        self.assertEqual([chunk async for chunk in tokens], [])
+                    else:
+                        with self.assertRaises((RuntimeError, json.JSONDecodeError)):
+                            await anext(tokens)
+
+    async def test_inference_failure_does_not_emit_or_save_partial_action(self):
+        async def evidence(_query):
+            yield {"type": "evidence_assembled", "evidence": ""}
+
+        for fail in (True, False):
+            with self.subTest(fail=fail):
+
+                async def tokens(_prompt, _model, should_fail=fail):
+                    yield '```action\n{"action":"scale","deployment":"api","namespace":"shop","replicas":1}\n```'
+                    if should_fail:
+                        raise RuntimeError("model disconnected")
+
+                db = AsyncMock()
+                db.add = MagicMock()
+                result = MagicMock()
+                result.scalar_one_or_none.return_value = SimpleNamespace(id="session", messages=[], updated_at=None)
+                db.execute.return_value = result
+                session = MagicMock()
+                session.__aenter__ = AsyncMock(return_value=db)
+                session.__aexit__ = AsyncMock(return_value=False)
+                with (
+                    patch("app.api.ai.AsyncSessionLocal", return_value=session),
+                    patch("app.api.ai.investigate_target", side_effect=evidence),
+                    patch("app.api.ai._get_cluster_context", return_value=""),
+                    patch("app.api.ai.stream_ollama_tokens", side_effect=tokens),
+                ):
+                    response = await stream_chat(AnalyzeRequest(context="Investigate", session_id="session"))
+                    events = [event async for event in response.body_iterator]
+
+                action_events = [event for event in events if event.startswith("event: action")]
+                saved = db.add.call_args_list[-1].args[0]
+                done = next(event for event in events if event.startswith("event: done"))
+                self.assertEqual(json.loads(done.split("data: ", 1)[1])["status"], "error" if fail else "completed")
+                if fail:
+                    self.assertEqual(action_events, [])
+                    self.assertIsNone(saved.actions)
+                    self.assertIn("[Inference Error: response incomplete", saved.content)
+                    self.assertNotIn("model disconnected", saved.content)
+                else:
+                    self.assertEqual(len(action_events), 1)
+                    self.assertEqual(saved.actions[0]["action"], "scale")
 
 
 class OOMStreamTests(unittest.IsolatedAsyncioTestCase):

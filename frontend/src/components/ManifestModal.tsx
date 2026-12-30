@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import axios, { type AxiosError } from 'axios'
 import { X, Copy, Check, Download, FileCode, Loader2, Edit3, Eye, Play, ShieldCheck } from 'lucide-react'
@@ -88,12 +88,12 @@ export default function ManifestModal({
     enabled: isOpen && !!name && !!kind,
   })
 
-  useEffect(() => {
-    if (data?.yaml) {
-      setEditedYaml(data.yaml)
-      setApplyFeedback(null)
-    }
-  }, [data?.yaml, isOpen])
+  const [loadedManifest, setLoadedManifest] = useState<{ yaml: string; isOpen: boolean } | null>(null)
+  if (data?.yaml && (loadedManifest?.yaml !== data.yaml || loadedManifest?.isOpen !== isOpen)) {
+    setLoadedManifest({ yaml: data.yaml, isOpen })
+    setEditedYaml(data.yaml)
+    setApplyFeedback(null)
+  }
 
   const applyMutation = useMutation({
     mutationFn: ({ manifest, dryRun, overrideConflict }: ApplyRequest) =>
@@ -226,7 +226,9 @@ export default function ManifestModal({
           ) : error ? (
             <div className="p-6 text-center text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-lg m-4">
               <p className="font-semibold">Failed to load manifest</p>
-              <p className="text-xs text-rose-300 mt-1">{(error as any)?.response?.data?.detail || (error as Error).message}</p>
+              <p className="text-xs text-rose-300 mt-1">
+                {(axios.isAxiosError<{ detail?: string }>(error) && error.response?.data?.detail) || error.message}
+              </p>
             </div>
           ) : editMode ? (
             <textarea

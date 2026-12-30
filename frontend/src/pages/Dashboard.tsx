@@ -4,9 +4,35 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Cpu, HardDrive, AlertTriangle, CheckCircle2, Clock, RefreshCw, Activity, Layers, Sparkles, AlertOctagon, ArrowRight } from 'lucide-react'
 
+interface NodeMetric {
+  name: string
+  cpu_percent: number
+  cpu_display: string
+  memory_percent: number
+  memory_display: string
+}
+
+interface NodeItem {
+  name: string
+  status: string
+  cpu: string
+  memory: string
+  addresses?: Record<string, string>
+}
+
+interface ClusterEvent {
+  type: string
+  reason: string
+  namespace: string
+  message: string
+  timestamp: string | null
+  count: number
+  involved_object?: { kind: string; name: string }
+}
+
 export default function Dashboard() {
   const navigate = useNavigate()
-  const [eventFilter, setEventFilter] = useState<'all' | 'Warning'>('all')
+  const [eventFilter, setEventFilter] = useState<'_all' | 'Warning'>('_all')
 
   const { data: incidentStats } = useQuery({
     queryKey: ['incident-stats-dash'],
@@ -22,25 +48,25 @@ export default function Dashboard() {
 
   const { data: nodesData } = useQuery({
     queryKey: ['nodes'],
-    queryFn: () => axios.get('/api/cluster/nodes').then(r => r.data),
+    queryFn: () => axios.get<{ nodes: NodeItem[] }>('/api/cluster/nodes').then(r => r.data),
     refetchInterval: 30000,
   })
 
   const { data: metricsData, isFetching: metricsFetching } = useQuery({
     queryKey: ['cluster-metrics'],
-    queryFn: () => axios.get('/api/cluster/metrics').then(r => r.data),
+    queryFn: () => axios.get<{ cluster: { cpu_percent: number; memory_percent: number; cpu_display: string; memory_display: string }; nodes: NodeMetric[] }>('/api/cluster/metrics').then(r => r.data),
     refetchInterval: 10000,
   })
 
   const { data: eventsData } = useQuery({
     queryKey: ['cluster-events', eventFilter],
-    queryFn: () => axios.get(`/api/cluster/events?type=${eventFilter}&limit=10`).then(r => r.data),
+    queryFn: () => axios.get<{ events: ClusterEvent[]; warnings_count: number }>(`/api/cluster/events?type=${eventFilter}&limit=10`).then(r => r.data),
     refetchInterval: 15000,
   })
 
   const clusterMetrics = metricsData?.cluster
-  const nodeMetricsMap: Record<string, any> = {}
-  metricsData?.nodes?.forEach((n: any) => {
+  const nodeMetricsMap: Record<string, NodeMetric> = {}
+  metricsData?.nodes?.forEach((n) => {
     nodeMetricsMap[n.name] = n
   })
 
@@ -221,7 +247,7 @@ export default function Dashboard() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-800/80">
-              {nodesData?.nodes?.map((node: any) => {
+              {nodesData?.nodes?.map((node) => {
                 const live = nodeMetricsMap[node.name]
                 return (
                   <tr key={node.name} className="hover:bg-gray-800/30 transition-colors">
@@ -285,7 +311,7 @@ export default function Dashboard() {
           <div className="flex items-center gap-2">
             <Activity size={16} className="text-blue-400" />
             <h3 className="text-sm font-semibold text-gray-100">Cluster Events Feed</h3>
-            {eventsData?.warnings_count > 0 && (
+            {eventsData && eventsData.warnings_count > 0 && (
               <span className="px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs font-semibold">
                 {eventsData.warnings_count} Warning{eventsData.warnings_count > 1 ? 's' : ''}
               </span>
@@ -294,9 +320,9 @@ export default function Dashboard() {
 
           <div className="flex items-center gap-1 bg-gray-800/80 p-1 rounded-lg border border-gray-700/60 text-xs">
             <button
-              onClick={() => setEventFilter('all')}
+              onClick={() => setEventFilter('_all')}
               className={`px-2.5 py-1 rounded font-medium transition ${
-                eventFilter === 'all'
+                eventFilter === '_all'
                   ? 'bg-blue-600 text-white shadow-sm'
                   : 'text-gray-400 hover:text-gray-200'
               }`}
@@ -323,7 +349,7 @@ export default function Dashboard() {
               {eventFilter === 'Warning' ? 'No recent cluster warning events. Cluster is running smoothly!' : 'No events found.'}
             </div>
           ) : (
-            eventsData?.events?.map((ev: any, idx: number) => {
+            eventsData?.events?.map((ev, idx) => {
               const isWarning = ev.type === 'Warning'
               return (
                 <div key={idx} className="p-4 hover:bg-gray-800/20 transition-colors flex items-start justify-between gap-4">

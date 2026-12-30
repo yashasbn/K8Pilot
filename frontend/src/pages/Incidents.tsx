@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
-import axios from 'axios'
+import axios, { type AxiosError } from 'axios'
 import {
   AlertTriangle,
   AlertOctagon,
@@ -51,7 +51,7 @@ export default function Incidents() {
       setActionSuccessMsg('Test webhook delivered successfully!')
       setTimeout(() => setActionSuccessMsg(null), 4000)
     },
-    onError: (err: any) => {
+    onError: (err: AxiosError<{ detail?: string }>) => {
       alert(err?.response?.data?.detail || 'Failed to deliver test webhook')
     },
   })
@@ -118,7 +118,7 @@ export default function Incidents() {
       setActionSuccessMsg(res.data?.message || 'Self-healing action triggered successfully!')
       setTimeout(() => setActionSuccessMsg(null), 6000)
     },
-    onError: (err: any) => {
+    onError: (err: AxiosError<{ detail?: string }>) => {
       const errDetail = err.response?.data?.detail || err.message || 'Self-healing action failed'
       alert(`Healing error: ${errDetail}`)
     },

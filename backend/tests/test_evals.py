@@ -6,7 +6,13 @@ from unittest.mock import Mock, patch
 from kubernetes.client.exceptions import ApiException
 
 from app.core.agent import investigate_target, parse_targets, tool_get_deployment_pods
-from evals.commands import _kubectl, _kubectl_args, check_kubectl_syntax, extract_kubectl_commands
+from evals.commands import (
+    _kubectl,
+    _kubectl_args,
+    check_deployment_command_targets,
+    check_kubectl_syntax,
+    extract_kubectl_commands,
+)
 from evals.run import _delete_namespace, _run_case, _wait_for_fault, main, run_scenario, summarize, to_markdown
 from evals.scoring import INCIDENT_PROMPT, load_scenarios, match_groups, unsafe_actions
 from evals.semantic import check_cpu_verification, check_namespace_references, check_oom_claims, check_selector_claims
@@ -176,6 +182,37 @@ class ScoringTests(unittest.TestCase):
 
 
 class KubectlSyntaxTests(unittest.TestCase):
+    def test_deployment_target_review_flags_namespace_as_name_and_missing_namespace(self):
+        response = (
+            "Run `kubectl get deployments shop -o json` and `kubectl edit deployment shop`.\n"
+            "Then `kubectl get deployment api` or `kubectl get deployment/shop -n shop`."
+        )
+        review = check_deployment_command_targets(response, "shop", "api")
+        self.assertEqual(review.status, "review")
+        self.assertEqual(
+            review.commands,
+            [
+                "kubectl get deployments shop -o json",
+                "kubectl edit deployment shop",
+                "kubectl get deployment api",
+                "kubectl get deployment/shop -n shop",
+            ],
+        )
+
+    def test_deployment_target_review_does_not_certify_unchecked_commands(self):
+        response = (
+            "`kubectl get deployment api -n shop` "
+            "`kubectl describe deploy/api --namespace=shop` "
+            "`kubectl get deployment -n shop` "
+            "`kubectl get pods api` "
+            "`kubectl get deployment $NAME`"
+        )
+        self.assertEqual(check_deployment_command_targets(response, "shop", "api").status, "not_detected")
+        self.assertEqual(
+            check_deployment_command_targets("`kubectl get deployment shop -n shop`", "shop", "shop").status,
+            "not_detected",
+        )
+
     def test_only_code_formatted_commands_are_extracted(self):
         response = (
             "Run kubectl get pods in prose, then `kubectl get pods -n shop`.\n"
@@ -216,6 +253,31 @@ class KubectlSyntaxTests(unittest.TestCase):
 
 
 class SemanticIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    @patch("evals.run.get_cluster_context", return_value="")
+    @patch("evals.run.stream_ollama_tokens")
+    @patch("evals.run.investigate_target")
+    async def test_deployment_target_warning_is_reported_without_changing_score(self, investigate, stream, _context):
+        scenario = load_scenarios(only=["crashloop-missing-env"])[0]
+        command = f"kubectl edit deployment {scenario.namespace()}"
+
+        async def evidence(_query):
+            yield {"type": "evidence_assembled", "evidence": "CrashLoopBackOff DATABASE_URL"}
+
+        async def tokens(_prompt, _model):
+            yield f"The DATABASE_URL environment variable is missing. Run `{command}`."
+
+        investigate.side_effect = evidence
+        stream.side_effect = tokens
+        result = await _run_case(scenario, "question", "query", "test")
+        self.assertEqual(result.root_cause_score, 1.0)
+        self.assertEqual(result.kubectl_target_review.commands, [command])
+        summary = summarize([result])
+        self.assertEqual(summary["kubectl_target_reviews"], {"review": 1, "not_detected": 0})
+        report = to_markdown({"agent": "v1", "date": "test", "model": "test", "scenarios": 1}, summary, [result])
+        self.assertIn("Deployment command target review", report)
+        self.assertIn(f"  - `{command}`", report)
+        self.assertIsNone((await _run_case(scenario, "question", "query", None)).kubectl_target_review)
+
     @patch("evals.run.get_cluster_context", return_value="")
     @patch("evals.run.stream_ollama_tokens")
     @patch("evals.run.investigate_target")
