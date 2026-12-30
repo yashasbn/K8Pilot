@@ -2,7 +2,7 @@
 
 Your AI DevOps Engineer. Connect a Kubernetes cluster and get AI-powered monitoring, incident analysis, cost optimization, and auto-healing.
 
-**[Watch the captioned K8Pilot demo (54 seconds, WebM)](docs/demo/k8pilot-demo.webm)**
+**[Watch the captioned K8Pilot demo (59 seconds, WebM)](docs/demo/k8pilot-demo.webm)**
 
 Follow a failing checkout pod on a local Kubernetes cluster. Start with live metrics and incident alerts, inspect the logs, then compare them with a saved Ollama diagnosis. The tour also covers action approvals, workload controls, a YAML dry-run, Service and Ingress routing, and the audit trail for a separate scaling operation.
 
