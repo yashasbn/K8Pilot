@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useOutletContext } from 'react-router-dom'
-import axios from 'axios'
+import axios, { type AxiosError } from 'axios'
 import {
   Layers,
   Database,
@@ -159,7 +159,7 @@ function WorkloadList({ context }: { context: string | null }) {
       setTimeout(() => setSuccessToast(null), 3000)
       queryClient.invalidateQueries({ queryKey: ['workloads'] })
     },
-    onError: (err: any) => {
+    onError: (err: AxiosError<{ detail?: string }>) => {
       alert(`Scale failed: ${err?.response?.data?.detail || err.message}`)
     },
   })
@@ -192,7 +192,7 @@ function WorkloadList({ context }: { context: string | null }) {
       setTimeout(() => setSuccessToast(null), 3000)
       queryClient.invalidateQueries({ queryKey: ['workloads'] })
     },
-    onError: (err: any, variables) => {
+    onError: (err: AxiosError<{ detail?: string }>, variables) => {
       setRestartingMap((prev) => ({
         ...prev,
         [`${variables.kind}/${variables.ns}/${variables.name}`]: false,

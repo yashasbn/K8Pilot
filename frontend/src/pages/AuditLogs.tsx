@@ -25,7 +25,7 @@ interface AuditLogItem {
   resource_name: string
   namespace: string
   initiated_by: string
-  payload: Record<string, any> | null
+  payload: Record<string, unknown> | null
   status: string
   message: string | null
   created_at: string

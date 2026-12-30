@@ -70,7 +70,8 @@ export default function MarkdownRenderer({ content, onApplyYaml }: MarkdownRende
           ),
           code({ className, children, ...props }) {
             const match = /language-(\w+)/.exec(className || '')
-            const codeString = String(children).replace(/\n$/, '')
+            const codeString = String(children ?? '').replace(/\n$/, '')
+            if (!codeString.trim()) return null
             const isBlock = Boolean(match) || codeString.includes('\n')
 
             if (!isBlock) {

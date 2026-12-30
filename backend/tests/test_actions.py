@@ -96,6 +96,15 @@ class ApplyDocsTests(unittest.TestCase):
         self.assertIn("already applied before failure: ConfigMap/probe (applied)", raised.exception.message)
 
 
+class ActionExtractionTests(unittest.TestCase):
+    def test_optional_scale_example_is_not_an_approval_request(self):
+        action = {"action": "scale", "deployment": "api", "namespace": "shop", "replicas": 1}
+        block = f"```action\n{json.dumps(action)}\n```"
+        suggested = "If you want to scale your deployment, use this JSON action block:\n\n" + block
+        self.assertEqual(extract_actions_from_response(suggested), [])
+        self.assertEqual(extract_actions_from_response(suggested + "\n\nRequested change:\n" + block), [action])
+
+
 class ActionEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.settings = patch("app.main.settings", k8pilot_api_token=SecretStr(""))

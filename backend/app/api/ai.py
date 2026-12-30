@@ -338,7 +338,10 @@ def is_example_text(full_text: str, match_pos: int) -> bool:
     """Check if action is merely mentioned as a conversational example."""
     lookback = full_text[max(0, match_pos - 150) : match_pos].lower()
     indicators = ["for example", "such as", "e.g.", "like this:", "here is an example", "what's your first command"]
-    return any(ind in lookback for ind in indicators)
+    if any(ind in lookback for ind in indicators):
+        return True
+    # A conditional suggestion is not a request to perform that change.
+    return bool(re.search(r"\bif you(?: want| wish|'d like| would like) to\b[^.!?\n]*:\s*$", lookback))
 
 
 def extract_json_objects(text: str) -> list[dict]:
@@ -857,6 +860,7 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
 
         # 4. Stream tokens from LLM
         full_response = []
+        inference_failed = False
         if oom_pods:
             notice = (
                 "**Evidence note:** OOMKilled was observed, but it does not by itself prove the container "
@@ -875,14 +879,17 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
                     full_response.append(chunk)
                     yield f"event: token\ndata: {json.dumps({'text': chunk})}\n\n"
         except Exception as err:
-            err_msg = f"\n\n[Inference Error: {err}]"
+            inference_failed = True
+            # Provider errors can contain request URLs with credentials.
+            logger.warning("AI inference failed: %s", type(err).__name__)
+            err_msg = "\n\n[Inference Error: response incomplete. Retry before acting.]"
             full_response.append(err_msg)
             yield f"event: token\ndata: {json.dumps({'text': err_msg})}\n\n"
 
         response_text = "".join(full_response)
 
         # 5. Extract pending actions safely
-        action_candidates = extract_actions_from_response(response_text, observed)
+        action_candidates = [] if inference_failed else extract_actions_from_response(response_text, observed)
         if action_candidates:
             yield f"event: action\ndata: {json.dumps(action_candidates)}\n\n"
 
@@ -907,7 +914,8 @@ async def stream_chat(req: AnalyzeRequest, x_gemini_api_key: str | None = Header
             logger.exception("Failed to persist chat history; continuing without it")
 
         # 7. Final done event
-        yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'status': 'completed'})}\n\n"
+        status = "error" if inference_failed else "completed"
+        yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'status': status})}\n\n"
 
     return StreamingResponse(
         event_generator(),

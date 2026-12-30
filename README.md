@@ -2,6 +2,10 @@
 
 Your AI DevOps Engineer. Connect a Kubernetes cluster and get AI-powered monitoring, incident analysis, cost optimization, and auto-healing.
 
+**[Watch the captioned K8Pilot demo (54 seconds, WebM)](docs/demo/k8pilot-demo.webm)**
+
+Follow a failing checkout pod on a local Kubernetes cluster. Start with live metrics and incident alerts, inspect the logs, then compare them with a saved Ollama diagnosis. The tour also covers action approvals, workload controls, a YAML dry-run, Service and Ingress routing, and the audit trail for a separate scaling operation.
+
 ## Disk Space & Resource Requirements
 
 Running the full K8Pilot stack locally requires a minimum amount of disk space and system resources to accommodate Docker images, local AI models, and the local Kubernetes cluster:
@@ -98,7 +102,9 @@ On **Workloads**, K8Pilot checks the backend identity's access for each visible 
 
 On **Pods**, opening a pod checks **Delete Pod** and **Terminal** separately. The operator role permits deletion in bound namespaces, not terminal access. The terminal requires both `get` and `create` on `pods/exec` for that pod, even on older clusters that accept `get` alone. Use **Refresh access** after a binding change. While a check is pending or unavailable, both actions stay disabled; logs, events, details and diagnosis remain available.
 
-In **AI Assistant**, proposals to scale or restart a Deployment or delete a pod use the same checks before **Confirm & Run** becomes available. Saved chats are checked against the **current** context, not the one where the conversation started. Check the displayed target before confirming. An omitted namespace means `default`. Use **Refresh access** after a binding changes. **Deny** remains available even if the check fails.
+In **AI Assistant**, proposals to scale or restart a Deployment or delete a pod use the same checks before **Confirm & Run** becomes available. Permission checks do not verify whether an action is appropriate: AI diagnoses, commands and manifests can be wrong, so review them before acting. Saved chats are checked against the **current** context, not the one where the conversation started. Check the displayed target before confirming. An omitted namespace means `default`. Use **Refresh access** after a binding changes. **Deny** remains available even if the check fails.
+
+K8Pilot filters recognizable examples and conditional suggestions out of action cards. This is a heuristic, not a guarantee. Chat waits for a successful completion signal from Ollama or Gemini before offering actions or YAML **Apply**. If the stream fails or disconnects, retry rather than acting on the partial answer.
 
 **Pod deletion is tied to the original cluster and pod UID, not just the name.** If a StatefulSet replaces `web-0`, an old drawer or chat cannot delete the replacement. Reopen the pod to inspect it. For AI deletion, request a new proposal naming the pod and namespace if the original pod was not in the assistant's inventory or the chat predates identity checks. Deleting a standalone pod can be permanent.
 

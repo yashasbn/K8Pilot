@@ -587,6 +587,8 @@ CRITICAL RULES:
   flags you know exist, and pass -n <namespace> for namespaced resources. kubectl top shows current usage only;
   it cannot show past or peak usage, or schedulable capacity.
 - NEVER output fake or placeholder action blocks in conversational prose.
+- For missing configuration, identify the missing setting without inventing its value. Scaling or deleting
+  pods does not supply a missing setting. Do not offer unrelated or optional actions as action blocks.
 - If no action is needed (e.g. benign deprecation warnings), recommend no action.
 
 AUTONOMOUS SRE INVESTIGATION EVIDENCE:
@@ -616,15 +618,17 @@ async def stream_ollama_tokens(prompt: str, model: str) -> AsyncGenerator[str, N
             async for line in response.aiter_lines():
                 if not line:
                     continue
-                try:
-                    chunk = json.loads(line)
-                    text = chunk.get("response", "")
-                    if text:
-                        yield text
-                    if chunk.get("done"):
-                        break
-                except Exception:
-                    continue
+                chunk = json.loads(line)
+                if "error" in chunk:
+                    raise RuntimeError("Ollama reported a generation error")
+                text = chunk.get("response", "")
+                if text:
+                    yield text
+                if chunk.get("done") is True:
+                    if chunk.get("done_reason") not in (None, "stop"):
+                        raise RuntimeError("Ollama stopped before completing the response")
+                    return
+            raise RuntimeError("Ollama stream ended without a completion marker")
 
 
 async def stream_gemini_tokens(prompt: str, model: str, api_key: str) -> AsyncGenerator[str, None]:
@@ -638,18 +642,23 @@ async def stream_gemini_tokens(prompt: str, model: str, api_key: str) -> AsyncGe
         ) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
-                if line.startswith("data: "):
-                    data_str = line[6:].strip()
+                if line.startswith("data:"):
+                    data_str = line[5:].strip()
                     if not data_str:
                         continue
-                    try:
-                        data = json.loads(data_str)
-                        candidates = data.get("candidates", [])
-                        if candidates:
-                            parts = candidates[0].get("content", {}).get("parts", [])
-                            for p in parts:
-                                text = p.get("text", "")
-                                if text:
-                                    yield text
-                    except Exception:
+                    data = json.loads(data_str)
+                    if "error" in data:
+                        raise RuntimeError("Gemini reported a generation error")
+                    candidates = data.get("candidates", [])
+                    if not candidates:
                         continue
+                    candidate = candidates[0]
+                    for part in candidate.get("content", {}).get("parts", []):
+                        text = part.get("text", "")
+                        if text:
+                            yield text
+                    if reason := candidate.get("finishReason"):
+                        if reason != "STOP":
+                            raise RuntimeError("Gemini stopped before completing the response")
+                        return
+            raise RuntimeError("Gemini stream ended without a completion marker")

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import axios from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -26,13 +26,14 @@ const conflict = {
 
 function renderModal(readOnly = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(
+  const result = render(
     <QueryClientProvider client={client}>
       <ClusterReadOnlyContext.Provider value={readOnly}>
         <ManifestModal isOpen onClose={() => {}} kind="Deployment" name="web" namespace="shop" />
       </ClusterReadOnlyContext.Provider>
     </QueryClientProvider>,
   )
+  return { ...result, client }
 }
 
 describe('ManifestModal', () => {
@@ -147,5 +148,24 @@ describe('ManifestModal', () => {
     await user.click(screen.getByRole('button', { name: 'Dry-Run' }))
     expect(await screen.findByText('Object modified')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Force Apply' })).not.toBeInTheDocument()
+  })
+
+  it('discards the draft and preview when the live manifest changes', async () => {
+    mockedAxios.post.mockResolvedValue({ data: { message: 'Dry-run succeeded', preview } })
+    const user = userEvent.setup()
+    const { client } = renderModal()
+    await user.click(await screen.findByRole('button', { name: 'Edit YAML' }))
+    await user.type(screen.getByRole('textbox'), '# draft')
+    await user.click(screen.getByRole('button', { name: 'Dry-Run' }))
+    expect(await screen.findByText('/spec/replicas')).toBeVisible()
+
+    const updated = manifest.replace('resourceVersion: "42"', 'resourceVersion: "43"')
+    act(() => client.setQueryData(['manifest', 'Deployment', 'web', 'shop'], { yaml: updated }))
+    expect(await screen.findByRole('textbox')).toHaveValue(updated)
+    expect(screen.queryByText('/spec/replicas')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Dry-Run' }))
+    expect(mockedAxios.post).toHaveBeenLastCalledWith('/api/actions/apply-yaml', {
+      manifest: updated, namespace: 'shop', dry_run: true, include_diff: true,
+    })
   })
 })

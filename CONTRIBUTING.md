@@ -110,6 +110,14 @@ be poor advice; commands in prose are not checked. Results depend on the
 installed `kubectl` version, are reported as unavailable without `kubectl`, and
 do not change keyword scores or CI exit status.
 
+For explicitly named Deployments in `kubectl get`, `describe`, and `edit`
+commands, LLM scorecards flag a missing namespace flag or the scenario
+namespace used as the Deployment name for review. The checker only recognizes
+commands in code formatting with the verb and resource immediately after
+`kubectl`; it does not validate resource existence, shell variables, context,
+other resource kinds, or the overall advice. A flagged command can be valid,
+and no match is not a pass. These warnings do not affect scores or exit status.
+
 The library includes failed readiness probes, unschedulable CPU requests, a
 service selector mismatch, and a pending PVC with a missing storage class, as
 well as the original container-failure scenarios. Event-based scenarios wait

@@ -129,6 +129,9 @@ export default function ActionCard({ proposal, onDeny, onConfirm }: {
             )}
           </div>
           {action === 'delete_pod' && <p className="text-xs">Deletion may be permanent. Kubernetes may not create a replacement.</p>}
+          {action !== 'get_logs' && (
+            <p className="text-xs text-amber-300">AI-proposed action: verify it addresses the issue before confirming. Permission does not mean the action is appropriate.</p>
+          )}
           {note && <p role="status" className="text-xs text-amber-300">{note}</p>}
         </div>
       </div>

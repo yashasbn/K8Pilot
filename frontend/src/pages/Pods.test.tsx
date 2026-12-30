@@ -7,7 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ClusterReadOnlyContext } from '../lib/clusterAccess'
 import Pods from './Pods'
 
-vi.mock('axios', () => ({ default: { get: vi.fn(), post: vi.fn() } }))
+vi.mock('axios', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('axios')>()
+  return { default: { ...actual.default, get: vi.fn(), post: vi.fn() } }
+})
 
 const get = vi.mocked(axios.get)
 const post = vi.mocked(axios.post)
@@ -98,7 +101,7 @@ describe('Pod drawer permissions', () => {
     const { user, open } = renderPods()
     await open()
     await waitFor(() => expect(button('Delete Pod')).toBeEnabled())
-    post.mockRejectedValueOnce({ response: { status: 409, data: { detail: 'Pod changed' } } })
+    post.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail: 'Pod changed' } } })
     await user.click(button('Delete Pod'))
     expect(alert).toHaveBeenCalledWith(expect.stringContaining('Pod changed'))
     expect(screen.queryByText('Delete Pod')).not.toBeInTheDocument()
@@ -119,6 +122,19 @@ describe('Pod drawer permissions', () => {
     expect(screen.getByText(/No events recorded/)).toBeVisible()
     await user.click(button('Container Details'))
     expect(screen.getByText('Pod Overview')).toBeVisible()
+  })
+
+  it('reloads logs for a new tail length and displays a refresh failure', async () => {
+    const { user, open } = renderPods()
+    await open()
+    expect(await screen.findByText('pod log')).toBeVisible()
+    await user.click(button('250'))
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/api/actions/logs', {
+      name: 'web', namespace: 'shop', tail_lines: 250,
+    }))
+    post.mockRejectedValueOnce({ isAxiosError: true, response: { data: { detail: 'Logs unavailable' } } })
+    await user.click(button('Refresh'))
+    expect(await screen.findByText('Error fetching logs: Logs unavailable')).toBeVisible()
   })
 
   it('withdraws cached grants during refresh, on failure and when an open terminal loses access', async () => {
@@ -159,7 +175,7 @@ describe('Pod drawer permissions', () => {
     await user.click(button('Terminal'))
     await user.type(screen.getByPlaceholderText('Enter command...'), 'pwd')
     review.mockResolvedValue({ delete: false, exec: false })
-    post.mockRejectedValueOnce({ response: { status: 403, data: { detail: 'Forbidden' } } })
+    post.mockRejectedValueOnce({ isAxiosError: true, response: { status: 403, data: { detail: 'Forbidden' } } })
     await user.click(button('Run'))
     expect(await screen.findByText('Deletion and terminal not allowed')).toBeVisible()
     expect(screen.queryByPlaceholderText('Enter command...')).not.toBeInTheDocument()
