@@ -1,7 +1,8 @@
-import { render, screen } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import axios from 'axios'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Outlet, Route, Routes } from 'react-router-dom'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ClusterReadOnlyContext } from '../lib/clusterAccess'
 import AIChat from './AIChat'
@@ -12,25 +13,37 @@ vi.mock('axios', async (importOriginal) => {
 })
 
 const mockedAxios = vi.mocked(axios, true)
+const review = vi.fn<(url: string, params: unknown) => Promise<unknown>>()
 const proposal = { action: 'delete_namespace', name: 'shop', confirmation: 'shop', namespace_uid: 'fake', cluster_id: 'fake' }
 const preview = { name: 'shop', server: 'cluster.test', uid: 'live', cluster_id: 'reviewed' }
 
-function renderChat(action: Record<string, unknown> = proposal, readOnly = false, content = 'Proposal') {
-  mockedAxios.get.mockImplementation(async (url) => {
+function renderChat(action: Record<string, unknown> | Record<string, unknown>[] = proposal, readOnly = false, content = 'Proposal') {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  mockedAxios.get.mockImplementation(async (url, config) => {
     if (url === '/api/ai/sessions') {
       return { data: { sessions: [{ id: 'a', title: 'First chat' }, { id: 'b', title: 'Second chat' }] } }
     }
     if (url.startsWith('/api/ai/sessions/')) {
-      return { data: { messages: [{ role: 'assistant', content, actions: [action] }] } }
+      return { data: { messages: [{ role: 'assistant', content, actions: Array.isArray(action) ? action : [action] }] } }
     }
+    if (url.endsWith('-access')) return { data: await review(url, config?.params) }
     return { data: {} }
   })
-  render(
-    <ClusterReadOnlyContext.Provider value={readOnly}>
-      <MemoryRouter><AIChat /></MemoryRouter>
-    </ClusterReadOnlyContext.Provider>,
+  const page = (context: string) => (
+    <QueryClientProvider client={client}>
+      <ClusterReadOnlyContext.Provider value={readOnly}>
+        <MemoryRouter>
+          <Routes>
+            <Route element={<Outlet context={context} />}>
+              <Route index element={<AIChat />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </ClusterReadOnlyContext.Provider>
+    </QueryClientProvider>
   )
-  return userEvent.setup()
+  const { rerender } = render(page('first-cluster'))
+  return { ...userEvent.setup(), switchContext: () => rerender(page('second-cluster')) }
 }
 
 describe('AI chat action approval', () => {
@@ -54,6 +67,7 @@ describe('AI chat action approval', () => {
     expect(screen.getByRole('button', { name: 'Copy' })).toBeEnabled()
     expect(screen.queryByRole('button', { name: 'Apply to Cluster' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled()
+    expect(review).not.toHaveBeenCalled()
   })
 
   it('keeps namespace review read-only even after the live identity is available', async () => {
@@ -71,6 +85,7 @@ describe('AI chat action approval', () => {
     const user = renderChat(logs, true)
     await user.click(await screen.findByRole('button', { name: 'Confirm & Run' }))
     expect(mockedAxios.post).toHaveBeenCalledWith('/api/ai/execute-action', logs)
+    expect(review).not.toHaveBeenCalled()
   })
 
   it('discards saved approval fields and requires an exact typed name after a live review', async () => {
@@ -120,10 +135,85 @@ describe('AI chat action approval', () => {
 
   it('keeps the normal confirmation path for a rollout restart', async () => {
     const restart = { action: 'restart', deployment: 'web', namespace: 'shop' }
+    review.mockResolvedValue({ scale: false, restart: true })
     mockedAxios.post.mockResolvedValue({ data: { status: 'success', message: 'Restart requested' } })
     const user = renderChat(restart)
-    await user.click(await screen.findByRole('button', { name: 'Confirm & Run' }))
+    const run = await screen.findByRole('button', { name: 'Confirm & Run' })
+    await waitFor(() => expect(run).toBeEnabled())
+    await user.click(run)
     expect(mockedAxios.post).toHaveBeenCalledWith('/api/ai/execute-action', restart)
     expect(await screen.findByText(/Restart requested/)).toBeInTheDocument()
+  })
+
+  it('checks scale separately from restart for the actual Deployment and shows the default namespace', async () => {
+    review.mockResolvedValue({ scale: true, restart: false })
+    mockedAxios.post.mockResolvedValue({ data: { status: 'success', message: 'Scaled' } })
+    const user = renderChat([
+      { action: 'scale', deployment: 'web', replicas: 0, allowed: false },
+      { action: 'restart', deployment: 'web', allowed: true },
+    ])
+    expect(await screen.findByText('Restart not allowed')).toBeVisible()
+    expect(review).toHaveBeenCalledExactlyOnceWith('/api/cluster/workload-access', {
+      kind: 'Deployment', namespace: 'default', name: 'web',
+    })
+    expect(screen.getAllByText('default')).toHaveLength(2)
+    const [scale, restart] = screen.getAllByRole('button', { name: 'Confirm & Run' })
+    expect(restart).toBeDisabled()
+    expect(mockedAxios.post).not.toHaveBeenCalled()
+    await user.click(scale)
+    expect(mockedAxios.post).toHaveBeenCalledWith('/api/ai/execute-action', {
+      action: 'scale', deployment: 'web', namespace: 'default', replicas: 0,
+    })
+  })
+
+  it('requires deletion, not exec, and drops a saved pod grant on context switch', async () => {
+    const action = { action: 'delete_pod', name: 'web-0', namespace: 'shop' }
+    review.mockResolvedValueOnce({ delete: true, exec: false }).mockResolvedValue({ delete: false, exec: true })
+    const user = renderChat(action)
+    const run = await screen.findByRole('button', { name: 'Confirm & Run' })
+    await waitFor(() => expect(run).toBeEnabled())
+    expect(review).toHaveBeenCalledWith('/api/cluster/pod-access', { name: 'web-0', namespace: 'shop' })
+    expect(screen.getByText(/may be permanent/)).toBeVisible()
+    user.switchContext()
+    expect(screen.getByRole('button', { name: 'Confirm & Run' })).toBeDisabled()
+    expect(await screen.findByText('Pod deletion not allowed')).toBeVisible()
+    expect(screen.getByText('second-cluster')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Deny' }))
+    expect(mockedAxios.post).not.toHaveBeenCalled()
+  })
+
+  it('withdraws a grant while rechecking and rejects failed or malformed responses', async () => {
+    review.mockResolvedValueOnce({ scale: true, restart: true })
+    const user = renderChat({ action: 'restart', deployment: 'web' })
+    const run = await screen.findByRole('button', { name: 'Confirm & Run' })
+    await waitFor(() => expect(run).toBeEnabled())
+    let rejectReview!: (error: Error) => void
+    review.mockReturnValueOnce(new Promise((_, reject) => { rejectReview = reject }))
+    const refresh = screen.getByRole('button', { name: 'Refresh access' })
+    await user.click(refresh)
+    expect(await screen.findByText('Checking access...')).toBeVisible()
+    expect(run).toBeDisabled()
+    rejectReview(new Error('Unavailable'))
+    expect(await screen.findByText('Access check failed')).toBeVisible()
+    expect(run).toBeDisabled()
+    review.mockResolvedValueOnce({ restart: true })
+    await user.click(refresh)
+    await waitFor(() => expect(refresh).toBeEnabled())
+    expect(run).toBeDisabled()
+    expect(mockedAxios.post).not.toHaveBeenCalled()
+  })
+
+  it('never offers approval or requests access for ambiguous or incomplete proposals', async () => {
+    renderChat([
+      { action: 'restart', name: 'not-a-deployment' },
+      { action: 'scale', deployment: 'web', name: 'other', replicas: 2 },
+      { action: 'delete_pod', name: 'web-0', namespace: null },
+      { action: 'scale', deployment: 'web', replicas: '0' },
+    ])
+    const buttons = await screen.findAllByRole('button', { name: 'Confirm & Run' })
+    expect(buttons).toHaveLength(4)
+    for (const button of buttons) expect(button).toBeDisabled()
+    expect(review).not.toHaveBeenCalled()
+    expect(mockedAxios.post).not.toHaveBeenCalled()
   })
 })

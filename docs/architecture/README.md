@@ -165,11 +165,20 @@ The Python client uses a WebSocket GET. Kubernetes 1.35 added a
 enabled by default. The drawer conservatively requires both verbs on all
 clusters. Switching contexts closes the drawer and clears terminal state.
 
-Both pages skip reviews in read-only mode. The UI keys decisions by context,
+For both streamed and restored proposals, the [chat action card](../../frontend/src/components/ActionCard.tsx)
+checks the named Deployment for `scale` or `restart`, or the named pod for
+`delete_pod`. It uses the same target for review, display and confirmation,
+including `default` when the namespace is omitted. It does not treat a saved
+or model-generated permission as a grant. Log requests and manifest creation
+retain their existing controls; namespace deletion uses the separate review above.
+
+The [shared access hook](../../frontend/src/lib/clusterAccess.ts) skips
+reviews in read-only mode. The UI keys decisions by context,
 resource type, namespace and name, rechecks every minute and on manual refresh,
 and disables actions while checking or if the review fails, including in
-an open terminal. If Kubernetes denies a pod action with HTTP 403, the
-drawer rechecks access immediately.
+an open terminal. Only workload rows and chat cards near the viewport and
+the open pod drawer request reviews. If Kubernetes denies a pod action
+with HTTP 403, the drawer rechecks access immediately.
 
 These are advisory checks, not authorization for future operations. Other
 controls still reflect the startup policy; Kubernetes can deny any request,
